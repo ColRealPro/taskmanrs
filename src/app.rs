@@ -2416,10 +2416,10 @@ impl App {
         let sel = [self.st.theme, self.st.start_page, self.st.speed][i.min(2) as usize].min(items.len() as u32 - 1) as usize;
         let Some(q) = self.wid.iter().find(|w| w.id == Id::Combo(i)).map(|w| w.r) else { return };
         let w = items.iter().map(|t| self.tx.width(t.0, font::X14).ceil() as i32).max().unwrap_or(0);
-        // The box shrinks to its minimum while open, and the list lies over it with the chosen item in place.
-        let w = (w + self.d(36)).max(self.d(130));
+        // The list covers its box, with the chosen item in the box's place.
+        let w = (w + self.d(36)).max(q.w);
         let h = self.d(37 * items.len() as i32 + 10);
-        let x = (q.r() - self.d(130)).min(self.w - w).max(0);
+        let x = q.x.min(self.w - w).max(0);
         let y = (q.y - self.d(7 + 37 * sel as i32)).min(self.h - h).max(0);
         self.drop = Some(Drop { items, sel, hot: sel, r: Rect::new(x, y, w, h) });
         self.set_tip(String::new());
