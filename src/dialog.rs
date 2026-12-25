@@ -516,10 +516,10 @@ pub fn button(cx: &mut Cx, id: K, r: Rect, label: &str, primary: bool, on: bool,
         focus_ring(cx, r);
     }
 }
-pub fn combo(cx: &mut Cx, r: Rect, label: &str, hot: bool, down: bool, dip: f32, o: f32) {
+pub fn combo(cx: &mut Cx, r: Rect, label: &str, hot: bool, down: bool, dip: f32) {
     let (th, st) = (cx.th, state(true, hot, down));
     skin(cx, r, &neutral(th, st));
-    cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(12), r.y + cx.d(6), r.w, cx.d(20)), label, font::X14, ink(th, st).alpha(o), Al::L);
+    cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(12), r.y + cx.d(6), r.w, cx.d(20)), label, font::X14, ink(th, st), Al::L);
     let q = Rect::new(r.r() - cx.d(26), r.y, cx.d(12), r.h);
     if dip == 0.0 {
         return cx.tx.draw(cx.cv, q, "\u{E70D}", font::I10, ink(th, 2), Al::C);
@@ -553,10 +553,35 @@ pub fn link(cx: &mut Cx, r: Rect, label: &str, f: Font, hot: bool, down: bool) {
     let h = cx.tx.metrics(f).1.ceil() as i32;
     cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(2), r.y + (r.h - h) / 2, r.w, h), label, f, c, Al::L);
 }
-/// Popup surface shared by combo box lists.
+/// Popup surface of the command bar's menus.
 pub fn flyout(cx: &mut Cx, r: Rect) {
+    shadow(cx, r, 8.0 * cx.s, 4);
+    panel(cx, r);
+}
+/// The shadow of a combo box list, `o` of it. Size and strength as measured in WinUI 3.
+pub fn drop_shadow(cx: &mut Cx, r: Rect, o: f32) {
+    let (g, dy) = (cx.d(18), cx.d(8));
+    let q = r.inset(-g, -g, -g, -g);
+    let q = Rect { y: q.y + dy, ..q };
+    if o <= 0.0 || !cx.cv.visible(q) {
+        return;
+    }
+    let c = Color::rgb(0).alpha(if cx.th.dark { 0.226 } else { 0.122 } * o);
+    // A blurred edge is the logistic curve to within a level of grey.
+    let side = |d: f32| 1.0 / (1.0 + (-d * 1.7 / (5.0 * cx.s)).exp());
+    let along = |n: i32| (0..n).map(|i| side((i - g) as f32 + 0.5) * side((n - g - i) as f32 - 0.5)).collect::<Vec<_>>();
+    let (h, v, m) = (along(q.w), along(q.h), cx.d(8));
+    let inner = r.inset(m, m, m, m);
+    for (y, b) in (q.y..).zip(&v) {
+        for (x, a) in (q.x..).zip(&h) {
+            if !inner.has(x, y) {
+                cx.cv.px(x, y, c, a * b);
+            }
+        }
+    }
+}
+pub fn panel(cx: &mut Cx, r: Rect) {
     let rad = 8.0 * cx.s;
-    shadow(cx, r, rad, 4);
     cx.cv.round(r, rad, cx.th.flyout);
     cx.cv.round_stroke(r, rad, cx.s, Color(if cx.th.dark { 0x33000000 } else { 0x0f000000 }));
 }

@@ -113,9 +113,14 @@ impl Drop {
     fn off(&self, s: f32) -> f32 {
         (23.5 + 37.0 * self.sel as f32) * s - self.r.h as f32 / 2.0
     }
+    /// The list and its shadow.
+    fn area(&self, s: f32) -> Rect {
+        let g = (26.0 * s).ceil() as i32;
+        self.r.inset(-g, -g, -g, -g)
+    }
     fn paint(&self, cx: &mut Cx) {
         let th = cx.th;
-        dialog::flyout(cx, self.r);
+        dialog::panel(cx, self.r);
         for (i, (t, _)) in self.items.iter().enumerate() {
             let q = Rect::new(self.r.x + cx.d(6), self.r.y + cx.d(7 + 37 * i as i32), self.r.w - cx.d(12), cx.d(33));
             let sel = i == self.sel;
@@ -224,8 +229,6 @@ struct Ghost {
 #[derive(Clone, Copy, PartialEq)]
 enum Leave {
     Dialog,
-    /// Combo box list, with the chosen item's distance from the middle
-    Drop(f32),
     /// Slides back up under the command bar
     Slide,
     Fade(f32),
@@ -601,7 +604,7 @@ impl App {
         let id = self.ghosts.last().map_or(0, |g| g.id + 1);
         let ms = match how {
             Leave::Dialog => 83.0,
-            Leave::Drop(_) | Leave::Slide => 167.0,
+            Leave::Slide => 167.0,
             Leave::Fade(ms) => ms,
         };
         let win = Rect::new(0, 0, self.w, self.h);
@@ -625,10 +628,6 @@ impl App {
                     cx.cv.fill(Rect::new(0, 0, self.w, self.h), Color::rgb(0).alpha(0.30 * o));
                     cx.cv.put(&g.layer, Put { scale: 1.0 + 0.05 * anim::ease(anim::OUT, t / 167.0), o, at: mid(r), ..Put::default() });
                 }
-                Leave::Drop(off) => {
-                    let o = 1.0 - (t - 84.0) / 83.0;
-                    cx.cv.with_clip(self.split_clip(r, off, t, false), |cv| cv.put(&g.layer, Put { o, ..Put::default() }));
-                }
                 Leave::Slide => {
                     let dy = -h * anim::ease(anim::OUT, t / 167.0);
                     cx.cv.with_clip(Rect::new(0, r.y, self.w, self.h), |cv| cv.put(&g.layer, Put { dy, ..Put::default() }));
@@ -636,15 +635,6 @@ impl App {
                 Leave::Fade(ms) => cx.cv.put(&g.layer, Put { o: 1.0 - t / ms, ..Put::default() }),
             }
         }
-    }
-    /// The visible band of a combo box list while it opens or closes.
-    fn split_clip(&self, r: Rect, off: f32, t: f32, open: bool) -> Rect {
-        let (a, b) = anim::split(r.h as f32, off, t, open);
-        // The shadow belongs to an edge once that has been reached.
-        let g = self.d(18);
-        let y0 = if a <= 0.0 { r.y - g } else { r.y + a.round() as i32 };
-        let y1 = if b >= r.h as f32 { r.b() + g } else { r.y + b.round() as i32 };
-        Rect::new(r.x - g, y0, r.w + 2 * g, y1 - y0)
     }
     /// Hands the state of the mouse button to the icons that react to it.
     fn icons(&mut self) {
@@ -1715,10 +1705,7 @@ impl App {
                     } else if id == 8 {
                         dialog::button(cx, K::Id(i), q, side, false, self.swap.is_none(), hot, down, false);
                     } else {
-                        // The box shows its text again once the closing list lets go of it.
-                        let shut = self.ghosts.iter().filter(|g| matches!(g.how, Leave::Drop(_)) && g.r.has(q.x + q.w / 2, q.y + q.h / 2)).find_map(|g| anim::ms(K::Ghost(g.id)));
-                        let o = shut.map_or(1.0, |t| ((t - 84.0) / 83.0).clamp(0.0, 1.0));
-                        dialog::combo(cx, q, side, hot, down, anim::chevron(i), o);
+                        dialog::combo(cx, q, side, hot, down, anim::chevron(i));
                     }
                 }
                 SE::Check(i, t, _) => {
@@ -1739,7 +1726,13 @@ impl App {
     }
     fn draw_drop(&self, cx: &mut Cx) {
         let Some(p) = &self.drop else { return };
-        let clip = anim::ms(K::Drop).map_or(cx.cv.clip, |t| self.split_clip(p.r, p.off(cx.s), t, true));
+        let t = anim::ms(K::Drop);
+        dialog::drop_shadow(cx, p.r, t.map_or(1.0, anim::drop_shadow));
+        let clip = t.map_or(cx.cv.clip, |t| {
+            let (a, b) = anim::split(p.r.h as f32, p.off(cx.s), t);
+            let (a, b) = ((a.round() as i32).max(0), (b.round() as i32).min(p.r.h));
+            Rect { y: p.r.y + a, h: b - a, ..p.r }
+        });
         let (tx, th, s, icons, ipx) = (&mut *cx.tx, cx.th, cx.s, cx.icons, cx.ipx);
         cx.cv.with_clip(clip, |cv| p.paint(&mut Cx { cv, tx, th, s, icons, ipx }));
     }
@@ -2735,11 +2728,11 @@ impl App {
         let x = q.x.min(self.w - w).max(0);
         let y = (q.y - self.d(7 + 37 * sel as i32)).min(self.h - h).max(0);
         let r = Rect::new(x, y, w, h);
-        let g = self.d(18);
-        anim::start(K::Drop, 250.0, r.inset(-g, -g, -g, -g));
-        self.drop = Some(Drop { items, sel, hot: sel, r });
+        let p = Drop { items, sel, hot: sel, r };
+        anim::start(K::Drop, anim::DROP + anim::DROP_SHADOW, p.area(self.s));
+        self.inv_rect(p.area(self.s));
+        self.drop = Some(p);
         self.set_tip(String::new());
-        self.inv();
     }
     /// Which entry of the open list is at this point.
     fn drop_at(&self, x: i32, y: i32) -> Option<usize> {
@@ -2749,8 +2742,9 @@ impl App {
     }
     fn drop_pick(&mut self, i: Option<usize>) {
         let Some(p) = self.drop.take() else { return };
-        self.inv();
-        self.leave(p.r, Leave::Drop(p.off(self.s)), |cx| p.paint(cx));
+        // It goes at once, as in every WinUI 3 app.
+        anim::stop(K::Drop);
+        self.inv_rect(p.area(self.s));
         if let Some(i) = i.filter(|i| *i != p.sel) {
             self.cmd(p.items[i].1);
         }

@@ -448,10 +448,12 @@ fn motion_follows_the_winui_definitions() {
     near(a, 100.0);
     assert!((194.0..196.1).contains(&b));
     // A list opens around its chosen item and ends up whole.
-    let (a, b) = split(200.0, -80.0, 0.0, true);
+    let (a, b) = split(200.0, -80.0, 0.0);
     assert!(a < 20.0 && b > 20.0 && b < 120.0);
-    let (a, b) = split(200.0, -80.0, 250.0, true);
+    let (a, b) = split(200.0, -80.0, 250.0);
     assert!(a <= 0.0 && b >= 199.9);
+    // Its shadow waits for that.
+    assert!(drop_shadow(249.0) == 0.0 && (0.6..0.7).contains(&drop_shadow(350.0)) && drop_shadow(750.0) > 0.99);
 
     // Off: everything is where it belongs at once.
     let (k, r, on) = (K::Id(Id::More), Rect::new(0, 0, 9, 9), Color(0x80ffffff));

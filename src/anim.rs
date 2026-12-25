@@ -304,16 +304,20 @@ pub fn pill(a: f32, b: f32, h: f32, t: f32) -> (f32, f32) {
     };
     if b > a { (a + near, a + far + h) } else { (a - far, a - near + h) }
 }
-/// Which part of a combo box list shows, as (top, bottom). It opens and closes
-/// around the chosen item, which is `off` from the middle.
-pub fn split(h: f32, off: f32, t: f32, open: bool) -> (f32, f32) {
-    let shut = |k: f32| if off.abs() > h * (1.0 - k) / 2.0 { 2.0 * (h * k / 2.0 - (h / 2.0 - off.abs())) / h + k } else { k };
-    let full = 2.0 * (0.5 + off.abs() / h);
-    let k = if open {
-        let a = shut(0.5);
-        a + (full - a) * ease(OUT, t / 250.0)
-    } else {
-        full + (shut(0.15) - full) * ease(OUT, t / 167.0)
-    };
+/// How long a combo box list takes to open, and then its shadow to come up.
+pub const DROP: f32 = 250.0;
+pub const DROP_SHADOW: f32 = 500.0;
+/// Which part of an opening combo box list shows, as (top, bottom). It opens around
+/// the chosen item, which is `off` from the middle.
+pub fn split(h: f32, off: f32, t: f32) -> (f32, f32) {
+    let off_ = off.abs();
+    let from = if off_ > h / 4.0 { 0.5 + 2.0 * (off_ / h - 0.25) } else { 0.5 };
+    let full = 1.0 + 2.0 * off_ / h;
+    let k = from + (full - from) * ease(OUT, t / DROP);
     (h / 2.0 + off - k * h / 2.0, h / 2.0 + off + k * h / 2.0)
+}
+/// Strength of the list's shadow: none until the list is open, then it settles in.
+/// WinUI 3 apps do it this way (measured), Task Manager's older WinUI does not.
+pub fn drop_shadow(t: f32) -> f32 {
+    if t < DROP { 0.0 } else { 1.0 - (-(t - DROP) / 97.0).exp() }
 }
