@@ -97,6 +97,25 @@ struct Drop {
     hot: usize,
     r: Rect,
 }
+/// The open overflow list of the command bar, or its "View" menu.
+struct Fly {
+    items: Vec<MI>,
+    view: bool,
+    hot: usize,
+    down: bool,
+    r: Rect,
+}
+impl Fly {
+    fn height(&self, i: usize) -> i32 {
+        if matches!(self.items[i], MI::Sep) { 9 } else if self.view { 40 } else { 32 }
+    }
+    fn top(&self, i: usize) -> i32 {
+        (0..i).map(|k| self.height(k)).sum::<i32>() + if self.view { 3 } else { 5 }
+    }
+    fn on(&self, i: usize) -> bool {
+        matches!(self.items.get(i), Some(MI::Item(_, _, true, _) | MI::Sub(_, _, true)))
+    }
+}
 struct Button {
     glyph: &'static str,
     label: &'static str,
@@ -144,6 +163,7 @@ pub struct App {
     overflow: Vec<Cmd>,
     pub dlg: Option<Dialog>,
     drop: Option<Drop>,
+    fly: Option<Fly>,
     pub perf: PerfUi,
     pub modal: Vec<Modal>,
     pub active: bool,
@@ -201,7 +221,7 @@ impl App {
         let flat = lists[0].sort != c::NAME;
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
-            overflow: Vec::new(), dlg: None, drop: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
+            overflow: Vec::new(), dlg: None, drop: None, fly: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
             replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
             dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
         }
@@ -497,6 +517,11 @@ impl App {
                 "replacing" => self.replacing = true,
                 "cards" => self.cards = [n != 0; 3],
                 "drop" => self.combo(n as u8),
+                "more" => {
+                    self.layout();
+                    self.more_menu();
+                }
+                "hot" => self.fly_hot(n as usize),
                 "key" => {
                     self.key(n as u16, false, false, false);
                 }
@@ -1084,6 +1109,7 @@ impl App {
             });
         }
         self.draw_drop(cx);
+        self.draw_fly(cx);
         if let Some(d) = &mut self.dlg {
             d.paint(cx, win);
         }
@@ -1372,6 +1398,58 @@ impl App {
             cx.tx.draw_top(cx.cv, Rect::new(q.x + cx.d(12), q.y + cx.d(6), q.w, cx.d(19)), t, font::X14, th.text, Al::L);
         }
     }
+    fn draw_fly(&self, cx: &mut Cx) {
+        let (Some(p), th) = (&self.fly, cx.th) else { return };
+        dialog::flyout(cx, p.r);
+        let l = cx.d(1).max(1);
+        if !p.view {
+            cx.cv.round_stroke(p.r, 8.0 * cx.s, cx.s, Color(if th.dark { 0x33000000 } else { 0x15000000 }));
+        }
+        for (i, m) in p.items.iter().enumerate() {
+            let q = Rect::new(p.r.x + l, p.r.y + cx.d(p.top(i)), p.r.w - 2 * l, cx.d(p.height(i)));
+            let (t, cmd, on, tick) = match m {
+                MI::Item(t, c, on, tick) | MI::Radio(t, c, on, tick) => (t, Some(*c), *on, *tick),
+                MI::Sub(t, _, on) => (t, None, *on, false),
+                MI::Sep => {
+                    cx.cv.fill(Rect::new(q.x, q.y + cx.d(4), q.w, l), Color(if th.dark { 0x15ffffff } else { 0x0f000000 }));
+                    continue;
+                }
+            };
+            if on && i == p.hot {
+                let g = if p.view { cx.d(2) } else { 0 };
+                let c = if th.dark { [0x0fffffff, 0x0affffff] } else { [0x09000000, 0x06000000] };
+                cx.cv.round(Rect::new(q.x + cx.d(4), q.y + g, q.w - cx.d(8), q.h - 2 * g), 4.0 * cx.s, Color(c[p.down as usize]));
+            }
+            let (ink, dim) = (dialog::ink(th, if on { 0 } else { 3 }), dialog::ink(th, if on { 2 } else { 3 }));
+            let (t, key) = t.split_once('\t').unwrap_or((t, ""));
+            let x = cx.d(if p.view { 43 } else { 38 });
+            cx.tx.draw(cx.cv, Rect::new(q.x + x, q.y, q.w - x, q.h), &t.replace('&', ""), font::X14, ink, Al::L);
+            if p.view {
+                if tick {
+                    cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(15), q.y, cx.d(12), q.h), "\u{E73E}", font::I12, dim, Al::C);
+                }
+                continue;
+            }
+            cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(12), q.y, cx.d(16), q.h), cmd.map_or("", |c| self.fly_icon(c)), font::I16, ink, Al::C);
+            let e = Rect::new(q.x, q.y, q.w - cx.d(12), q.h);
+            if cmd.is_none() {
+                cx.tx.draw(cx.cv, e, "\u{E974}", font::I12, dim, Al::R);
+            } else {
+                cx.tx.draw(cx.cv, e, key, font::X12, dim, Al::R);
+            }
+        }
+    }
+    fn fly_icon(&self, c: Cmd) -> &'static str {
+        match c {
+            Cmd::Copy => "\u{E8C8}",
+            Cmd::ResMon => "\u{EC48}",
+            Cmd::GoDetails => "\u{E8FD}",
+            Cmd::Search => "\u{F78B}",
+            Cmd::OpenLoc => "\u{ED25}",
+            Cmd::OpenServices => "\u{E7C5}",
+            _ => self.buttons().0.iter().find(|b| b.cmd == c).map_or("", |b| b.glyph),
+        }
+    }
     fn set_thumb(&self) -> Option<Rect> {
         let b = self.body();
         if self.set_h <= b.h || b.h <= 0 {
@@ -1483,6 +1561,9 @@ impl App {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
         let s = self.s;
+        if self.fly.is_some() {
+            return self.fly_hot(self.fly_at(x, y));
+        }
         if self.drop.is_some() {
             let i = self.drop_at(x, y);
             if let Some(p) = self.drop.as_mut().filter(|p| i.is_some_and(|i| i != p.hot)) {
@@ -1603,6 +1684,16 @@ impl App {
             l.relayout();
         }
         let s = self.s;
+        let i = self.fly_at(x, y);
+        if let Some(p) = &mut self.fly {
+            if !p.r.has(x, y) {
+                return self.fly_close();
+            }
+            p.down = true;
+            p.hot = i;
+            let r = p.r;
+            return self.inv_rect(r);
+        }
         if self.drop.as_ref().is_some_and(|p| !p.r.has(x, y)) {
             return self.drop_pick(None);
         }
@@ -1725,6 +1816,13 @@ impl App {
     }
     pub fn mouse_up(&mut self, x: i32, y: i32) {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
+        let i = self.fly_at(x, y);
+        if let Some(p) = &mut self.fly {
+            if std::mem::take(&mut p.down) && p.r.has(x, y) {
+                self.fly_pick(i);
+            }
+            return;
+        }
         if self.drop.is_some() {
             if let Some(i) = self.drop_at(x, y) {
                 self.drop_pick(Some(i));
@@ -1847,7 +1945,7 @@ impl App {
     pub fn wheel(&mut self, x: i32, y: i32, delta: i32, horiz: bool) {
         let px = (delta as f32 / 120.0 * 84.0 * self.s) as i32;
         let s = self.s;
-        if self.drop.is_some() {
+        if self.drop.is_some() || self.fly.is_some() {
             return;
         }
         if let Some(d) = &mut self.dlg {
@@ -1937,6 +2035,24 @@ impl App {
     /// Returns true when handled.
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
         const TAB: u16 = 9;
+        if let Some(p) = &self.fly {
+            let n = p.items.len();
+            let step = |by: usize| (1..=n).map(|k| (p.hot.min(if by == 1 { n - 1 } else { n }) + k * by) % n).find(|&i| p.on(i)).unwrap_or(usize::MAX);
+            match vk {
+                0x26 => self.fly_hot(step(n - 1)),
+                0x28 => self.fly_hot(step(1)),
+                13 | 32 => self.fly_pick(p.hot),
+                27 | TAB => self.fly_close(),
+                _ => {
+                    // The letter behind the ampersand
+                    let hit = |t: &str| t.split_once('&').and_then(|(_, r)| r.chars().next()).is_some_and(|c| c.to_ascii_uppercase() as u32 == vk as u32);
+                    if let Some(i) = p.items.iter().position(|m| matches!(m, MI::Item(t, ..) | MI::Sub(t, ..) if hit(t))) {
+                        self.fly_pick(i);
+                    }
+                }
+            }
+            return true;
+        }
         if let Some(p) = &mut self.drop {
             match vk {
                 0x26 => p.hot = p.hot.saturating_sub(1),
@@ -2174,15 +2290,66 @@ impl App {
         if !v.is_empty() && !m.is_empty() {
             v.push(MI::Sep);
         }
-        // A lone "View" flyout opens directly.
+        let Some(q) = self.wid.iter().find(|w| w.id == Id::More).map(|w| w.r) else { return };
+        // A lone "View" menu opens directly.
         if v.is_empty() && m.len() == 1 && matches!(m[0], MI::Sub(..)) {
             if let MI::Sub(_, s, _) = m.remove(0) {
-                m = s;
+                return self.fly_open(s, true, q.x, q.b() + self.d(4));
             }
         }
         v.append(&mut m);
-        let at = self.wid.iter().find(|w| w.id == Id::More).map(|w| (w.r.x, w.r.b()));
-        self.popup(v, at);
+        self.fly_open(v, false, q.r() + self.d(6), q.b() + self.d(3));
+    }
+    /// Opens a flyout with its left (View) or right edge at x.
+    fn fly_open(&mut self, items: Vec<MI>, view: bool, x: i32, y: i32) {
+        let (mut a, mut b) = (0.0f32, 0.0f32);
+        for m in &items {
+            if let MI::Item(t, ..) | MI::Sub(t, ..) = m {
+                let (t, k) = t.split_once('\t').unwrap_or((t, ""));
+                a = a.max(self.tx.width(&t.replace('&', ""), font::X14));
+                b = b.max(if matches!(m, MI::Sub(..)) { 12.0 } else if k.is_empty() { 0.0 } else { self.tx.width(k, font::X12) });
+            }
+        }
+        let extra = if b > 0.0 { b + 36.0 * self.s } else { 0.0 };
+        let w = (a + extra).ceil() as i32 + self.d(if view { 60 } else { 52 });
+        let mut p = Fly { items, view, hot: usize::MAX, down: false, r: Rect::new(0, 0, 0, 0) };
+        let h = self.d(p.top(p.items.len()) + if view { 3 } else { 5 });
+        let x = if view { x } else { x - w };
+        p.r = Rect::new(x.min(self.w - w).max(0), y.min(self.h - h).max(0), w, h);
+        self.drop = None;
+        self.fly = Some(p);
+        self.set_tip(String::new());
+        self.inv();
+    }
+    fn fly_at(&self, x: i32, y: i32) -> usize {
+        let Some(p) = self.fly.as_ref().filter(|p| p.r.has(x, y)) else { return usize::MAX };
+        (0..p.items.len()).find(|&i| p.on(i) && (self.d(p.top(i))..self.d(p.top(i + 1))).contains(&(y - p.r.y))).unwrap_or(usize::MAX)
+    }
+    fn fly_hot(&mut self, i: usize) {
+        if let Some(p) = self.fly.as_mut().filter(|p| p.hot != i) {
+            p.hot = i;
+            let r = p.r;
+            self.inv_rect(r);
+        }
+    }
+    pub fn fly_close(&mut self) {
+        if self.fly.take().is_some() {
+            self.inv();
+        }
+    }
+    fn fly_pick(&mut self, i: usize) {
+        if !self.fly.as_ref().is_some_and(|p| p.on(i)) {
+            return;
+        }
+        let Some(mut p) = self.fly.take() else { return };
+        self.inv();
+        let y = p.r.y + self.d(p.top(i));
+        match p.items.swap_remove(i) {
+            MI::Item(_, c, ..) => self.cmd(c),
+            MI::Sub(_, s, _) => self.fly_open(s, true, p.r.x - self.d(120), y),
+            _ => {}
+        }
+        self.layout();
     }
     fn combo(&mut self, i: u8) {
         let items: Vec<(&'static str, Cmd)> = match i {
@@ -2226,6 +2393,10 @@ impl App {
     pub fn context(&mut self, at: Option<(i32, i32)>) {
         if self.dlg.is_some() {
             return;
+        }
+        if self.fly.is_some() || self.drop.is_some() {
+            self.fly_close();
+            return self.drop_pick(None);
         }
         let (x, y) = at.unwrap_or(self.mouse);
         if self.page == Page::Performance {

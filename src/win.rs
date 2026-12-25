@@ -385,7 +385,8 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if wp.0 & 0xFFFF == 0 {
                     tip(h, String::new());
                 }
-                with(|_| ());
+                let on = ACTIVE.get();
+                with(|a| if !on { a.fly_close() });
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
                 with(|a| a.reload_theme());
