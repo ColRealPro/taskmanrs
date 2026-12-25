@@ -47,11 +47,15 @@ impl HistItem {
             _ => 0,
         }
     }
-    /// `all` is the column's total over every app; the cell is shaded by its share.
+    /// `all` is the column's total over every app. A cell is shaded by its share of
+    /// that, the darker shades only once the total itself is worth noticing.
     pub fn cell(&self, col: u16, all: u64) -> Cell {
         let mut c = self.text(col);
         if (2..=5).contains(&col) {
-            c.heat = crate::model::heat(0, self.value(col) as f64 / all.max(1) as f64 * 100.0);
+            const M: u64 = 1 << 20;
+            let min = if col == 2 { [10, 20, 30, 40].map(|s| s * 10_000_000) } else { [7 * M, 12 * M, 19 * M, 26 * M] };
+            let share = self.value(col) as f64 / all.max(1) as f64;
+            c.heat = 1 + (0..4).rev().find(|&i| all > min[i] && share > [0.0, 0.1, 0.3, 0.5][i]).map_or(0, |i| i as u8 + 1);
         }
         c
     }
@@ -59,7 +63,7 @@ impl HistItem {
         match col {
             1 => Cell { text: self.name.clone().into(), icon: Some(self.icon), ..Default::default() },
             2 => {
-                let s = self.v[0] / 10_000_000;
+                let s = (self.v[0] / 10_000_000).max((self.v[0] > 0) as u64);
                 format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60).into()
             }
             _ => mb(self.value(col)),

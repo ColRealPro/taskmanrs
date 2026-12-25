@@ -161,7 +161,7 @@ pub struct App {
 }
 
 const RAIL: i32 = 50;
-const OPEN: i32 = 200;
+const OPEN: i32 = 240;
 const TOP: i32 = 52;
 
 impl App {
@@ -170,8 +170,8 @@ impl App {
         let th = Theme::load(st.theme);
         let lists = [
             List::new("processes", PROC_COLS, true, c::NAME, false, &st),
-            List::new("history", HISTORY_COLS, false, 1, false, &st),
-            List::new("startup", STARTUP_COLS, false, 1, false, &st),
+            List::new("history", HISTORY_COLS, true, 1, false, &st),
+            List::new("startup", STARTUP_COLS, true, 1, false, &st),
             List::new("users", USER_COLS, true, c::NAME, false, &st),
             List::new("details", DETAIL_COLS, false, 1, false, &st),
             List::new("services", SERVICE_COLS, false, 1, false, &st),
@@ -231,10 +231,14 @@ impl App {
     }
     fn band(&self) -> i32 {
         match self.page {
-            Page::Startup => self.d(34),
+            Page::Startup if self.bios.is_some() => self.d(47),
             Page::AppHistory => self.d(56),
             _ => 0,
         }
+    }
+    /// The filter only exists where there is a list to filter.
+    fn searchable(&self) -> bool {
+        !matches!(self.page, Page::Performance | Page::Settings)
     }
     pub fn search_rect(&self) -> Rect {
         let w = self.d(328).min(self.w - self.d(200) - self.d(160)).max(self.d(36));
@@ -477,6 +481,9 @@ impl App {
                 "net" => self.net_details(),
                 "end" => self.end_task(false),
                 "inactive" => self.active = false,
+                "keys" => v.split(',').filter_map(|k| k.parse().ok()).for_each(|k| {
+                    self.key(k, false, false, false);
+                }),
                 "wait" => self.wait_chain(),
                 "report" => {
                     if let Some(s) = &self.snap {
@@ -625,7 +632,7 @@ impl App {
             if t.as_ref().is_some_and(|t| t.image.eq_ignore_ascii_case("explorer.exe") && !t.win_only) {
                 b("\u{E777}", "Restart task", Cmd::Restart, "Restart the selected process", true)
             } else {
-                b("\u{E733}", "End task", Cmd::EndTask, "Terminate the selected process", t.is_some())
+                b(if self.page == Page::Details { "\u{F140}" } else { "\u{E733}" }, "End task", Cmd::EndTask, "Terminate the selected process", t.is_some())
             }
         };
         match self.page {
@@ -643,7 +650,7 @@ impl App {
                 MI::item("&Resource Monitor", Cmd::ResMon, true),
             ]),
             Page::AppHistory => {
-                v.push(b("\u{E8A7}", "Open app", Cmd::OpenApp, "Open the selected app", self.sel_row().is_some()));
+                m.push(MI::item("&Open app", Cmd::OpenApp, self.sel_row().is_some()));
             }
             Page::Startup => {
                 let i = self.sel_start();
@@ -655,18 +662,19 @@ impl App {
             Page::Users => {
                 v.push(b("\u{F69B}", "Disconnect", Cmd::Disconnect, "Log off the selected user", self.sel_user().is_some()));
                 v.push(b("\u{E716}", "Manage user accounts", Cmd::ManageUsers, "Open the Settings page to manage user accounts", true));
+                m.extend([MI::item("&Open file location", Cmd::OpenLoc, t.is_some()), MI::item("Search on&line", Cmd::Search, t.is_some())]);
             }
             Page::Details => {
                 v.push(end(&t));
-                v.push(b("\u{E679}", "Properties", Cmd::Props, "Open properties dialog for the selected process", t.as_ref().is_some_and(|t| !t.path.is_empty())));
+                m.push(MI::item("Propert&ies", Cmd::Props, t.as_ref().is_some_and(|t| !t.path.is_empty())));
             }
             Page::Services => {
                 let x = self.sel_svc();
                 v.push(b("\u{E768}", "Start", Cmd::SvcStart, "Start the selected service", x.is_some_and(|x| x.state == 1)));
                 v.push(b("\u{E71A}", "Stop", Cmd::SvcStop, "Stop the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
                 v.push(b("\u{E777}", "Restart", Cmd::SvcRestart, "Restart the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
+                v.push(b("\u{E7C5}", "Open Services", Cmd::OpenServices, "Open the Services management tool", true));
                 m.extend([
-                    MI::item("&Open Services", Cmd::OpenServices, true),
                     MI::item("Go to &details", Cmd::GoDetails, x.is_some_and(|x| x.pid != 0)),
                     MI::item("Search o&nline", Cmd::Search, x.is_some()),
                 ]);
@@ -674,6 +682,10 @@ impl App {
             Page::Settings => v.clear(),
         }
         (v, m)
+    }
+    /// Whether the command bar draws a separator after this button.
+    fn sep_after(&self, c: Cmd) -> bool {
+        c == Cmd::RunTask || c == Cmd::ManageUsers || c == Cmd::SvcRestart
     }
     fn sync_commands(&mut self) {
         let old: Vec<(Id, bool)> = self.wid.iter().map(|w| (w.id, w.on)).collect();
@@ -694,12 +706,11 @@ impl App {
         if self.chrome() {
             let nw = self.nav_w() - self.d(10);
             w.push(Widget { r: Rect::new(self.d(5), self.d(58), self.d(40), self.d(36)), id: Id::Burger, on: true, tip: if self.st.nav_open != 0 { "Close Navigation" } else { "Open Navigation" } });
-            let tips = self.st.nav_open == 0;
             for (i, p) in PAGES.iter().enumerate() {
-                w.push(Widget { r: Rect::new(self.d(5), self.d(98 + 40 * i as i32), nw, self.d(36)), id: Id::Nav(*p), on: true, tip: if tips { p.title() } else { "" } });
+                w.push(Widget { r: Rect::new(self.d(5), self.d(98 + 40 * i as i32), nw, self.d(36)), id: Id::Nav(*p), on: true, tip: p.title() });
             }
             let mut y = self.h - self.d(43);
-            w.push(Widget { r: Rect::new(self.d(5), y, nw, self.d(36)), id: Id::Nav(Page::Settings), on: true, tip: if tips { "Settings" } else { "" } });
+            w.push(Widget { r: Rect::new(self.d(5), y, nw, self.d(36)), id: Id::Nav(Page::Settings), on: true, tip: "Settings" });
             if !self.elevated {
                 y -= self.d(40);
                 if y > self.d(98 + 40 * 7) {
@@ -707,9 +718,11 @@ impl App {
                 }
             }
             let sr = self.search_rect();
-            w.push(Widget { r: sr, id: Id::Search, on: true, tip: "" });
-            w.push(Widget { r: Rect::new(sr.x, sr.y, self.d(40), sr.h), id: Id::SearchGo, on: true, tip: "Search" });
-            if !self.search.text.is_empty() {
+            if self.searchable() {
+                w.push(Widget { r: sr, id: Id::Search, on: true, tip: "Type a name, publisher, or PID to search" });
+                w.push(Widget { r: Rect::new(sr.x, sr.y, self.d(40), sr.h), id: Id::SearchGo, on: true, tip: "Search" });
+            }
+            if self.searchable() && !self.search.text.is_empty() {
                 w.push(Widget { r: Rect::new(sr.r() - self.d(36), sr.y + self.d(4), self.d(30), self.d(24)), id: Id::SearchClear, on: true, tip: "Clear" });
             }
             // Command bar, right aligned; what does not fit goes into "...".
@@ -722,7 +735,8 @@ impl App {
             let more_w = self.d(44);
             let avail = c.w - title_w - self.d(5);
             let mut more = !menu.is_empty();
-            let need = |n: usize, more: bool| widths[..n].iter().sum::<i32>() + if n > 1 { sep } else { 0 } + if more { more_w } else { 0 };
+            let seps: Vec<i32> = btns.iter().map(|b| if self.sep_after(b.cmd) { sep } else { 0 }).collect();
+            let need = |n: usize, more: bool| widths[..n].iter().chain(&seps[..n]).sum::<i32>() + if more { more_w } else { 0 };
             while n > 0 && need(n, more) > avail {
                 n -= 1;
                 more = true;
@@ -731,7 +745,7 @@ impl App {
             for (i, b) in btns.iter().enumerate() {
                 if i < n {
                     w.push(Widget { r: Rect::new(x, c.y + self.d(4), widths[i], self.d(41)), id: Id::Cmd(b.cmd), on: b.on, tip: b.tip });
-                    x += widths[i] + if i == 0 { sep } else { 0 };
+                    x += widths[i] + seps[i];
                 } else {
                     self.overflow.push(b.cmd);
                 }
@@ -920,9 +934,12 @@ impl App {
         if let Some(p) = &self.app_icon {
             cx.cv.image(cx.d(19), cx.d(16), cx.ipx, cx.ipx, p, 1.0);
         }
-        let col = if self.active { th.text } else { th.text.alpha(0.55) };
+        let col = if self.active { th.text } else { th.text.alpha(0.6) };
         let sr = self.search_rect();
         cx.tx.draw(cx.cv, Rect::new(cx.d(57), 0, (sr.x - cx.d(60)).max(0), cx.d(54)), "Task Manager", font::X12, col, Al::L);
+        if !self.searchable() {
+            return;
+        }
         let hot = matches!(self.hot, Id::Search | Id::SearchGo | Id::SearchClear);
         let rad = 4.0 * cx.s;
         if self.search.focus {
@@ -1029,15 +1046,18 @@ impl App {
                     let col = if w.on { th.text } else { th.disabled };
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(12), r.y, cx.d(16), r.h), b.glyph, font::I16, col, Al::C);
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(36), r.y, r.w, r.h), b.label, font::X12, col, Al::L);
-                    if cmd == Cmd::RunTask && btns.len() > 1 {
-                        cx.cv.round(Rect::new(r.r() + cx.d(2), c.y + cx.d(8), l, cx.d(32)), 0.5 * cx.s, th.line);
+                    if self.sep_after(cmd) {
+                        cx.cv.round(Rect::new(r.r() + cx.d(2), c.y + cx.d(9), l, cx.d(30)), 0.0, th.line);
+                        for y in [cx.d(8), cx.d(39)] {
+                            cx.cv.fill(Rect::new(r.r() + cx.d(2), c.y + y, l, l), th.line.alpha(0.7));
+                        }
                     }
                 }
                 Id::More => {
                     if hot {
                         cx.cv.round(r, 4.0 * cx.s, th.nav_hover);
                     }
-                    cx.tx.draw(cx.cv, r, "\u{E712}", font::I20, th.text, Al::C);
+                    cx.tx.draw(cx.cv, Rect::new(r.x, r.y + cx.d(1), r.w, r.h), "\u{E712}", font::I20, th.text, Al::C);
                 }
                 _ => {}
             }
@@ -1062,19 +1082,14 @@ impl App {
             cx.cv.fill(Rect::new(b.x, b.y, b.w, band), th.bg);
             if self.page == Page::Startup {
                 if let Some(v) = self.bios {
-                    let t = format!("{v:.1} seconds");
-                    let w = cx.tx.width(&t, font::UI).ceil() as i32;
-                    let r = Rect::new(b.x, b.y, b.w - cx.d(20), band);
-                    cx.tx.draw(cx.cv, r, &t, font::UI, th.text, Al::R);
-                    cx.tx.draw(cx.cv, r.inset(0, 0, w, 0), "Last BIOS time:  ", font::UI, th.label, Al::R);
+                    let r = Rect::new(b.x, b.y, b.w - cx.d(16), band);
+                    cx.tx.draw(cx.cv, r, &format!("Last BIOS time:  {v:.1} seconds"), font::UI, th.text, Al::R);
                 }
             } else {
                 let since = (self.st.hist_since_hi as u64) << 32 | self.st.hist_since_lo as u64;
                 let t = history::since(since as i64);
-                let msg = match self.hist_state {
-                    1 => "Reading usage history...".to_string(),
-                    _ => format!("Resource usage since {} for current user account.", short_date(&local_time(t))),
-                };
+                let who = if self.st.all_history != 0 { "current user and system accounts" } else { "current user account" };
+                let msg = format!("Resource usage since {} for {who}.", short_date(&local_time(t)));
                 cx.tx.draw(cx.cv, Rect::new(b.x + cx.d(16), b.y + cx.d(9), b.w, cx.d(18)), &msg, font::UI, th.text, Al::L);
                 let hot = self.hot == Id::ClearHistory;
                 cx.tx.draw(cx.cv, Rect::new(b.x + cx.d(16), b.y + cx.d(29), b.w, cx.d(18)), "Delete usage history", font::UI, if hot { th.accent.alpha(0.8) } else { th.accent }, Al::L);
@@ -1098,6 +1113,7 @@ impl App {
                 _ => Cell::default(),
             }
         };
+        l.lit = self.active && !self.search.focus;
         l.paint(cx, &mut tot, &mut cell);
         if l.rows.is_empty() {
             let lr = l.rect;
@@ -1111,7 +1127,7 @@ impl App {
                     dialog::button(cx, w.r, "Reset filter", false, true, self.hot == w.id, self.down == w.id, false);
                 }
             } else if self.page == Page::Startup && !self.start.is_empty() || self.page == Page::AppHistory && self.hist_state == 2 {
-                cx.tx.draw(cx.cv, r(60, 20), if self.page == Page::Startup { "There are no startup items to display" } else { "No data available" }, font::UI, th.label, Al::C);
+                cx.tx.draw(cx.cv, r(8, 15), if self.page == Page::Startup { "There are no startup items to display" } else { "No data available" }, font::UI, th.label, Al::C);
             }
         }
     }
@@ -1218,7 +1234,7 @@ impl App {
             if x < self.d(45) && y > self.d(8) {
                 return HTSYSMENU;
             }
-            if !self.search_rect().has(x, y) {
+            if !self.searchable() || !self.search_rect().has(x, y) {
                 return HTCAPTION;
             }
         }
@@ -1267,7 +1283,7 @@ impl App {
             let hb = matches!(h, Hit::VBar | Hit::HBar);
             if row != l.hover {
                 for r in [row, l.hover].into_iter().flatten().filter(|&r| r < l.rows.len()) {
-                    inv.push(l.row_rect(r));
+                    inv.push(l.span_rect(r));
                 }
                 l.hover = row;
             }
@@ -1412,6 +1428,10 @@ impl App {
     pub fn mouse_down(&mut self, x: i32, y: i32, double: bool, shift: bool, ctrl: bool) {
         self.mouse = (x, y);
         FOCUS.with(|f| f.set(false));
+        if let Some(l) = self.list_mut() {
+            l.head = None;
+            l.relayout();
+        }
         let s = self.s;
         if let Some(d) = &mut self.dlg {
             let h = d.hit(x, y, s);
@@ -1779,7 +1799,7 @@ impl App {
             self.go(PAGES[(vk - 0x31) as usize]);
             return true;
         }
-        if ctrl && vk == 0x46 {
+        if ctrl && vk == 0x46 && self.searchable() {
             self.search.focus = true;
             self.search.all();
             self.inv();
@@ -1852,7 +1872,28 @@ impl App {
         let Some(l) = self.list_mut() else { return false };
         let pg = l.page_rows();
         let cur = l.focus.and_then(|k| l.row_of(k));
+        let head = l.head;
         match vk {
+            // Tab goes between the column headers and the rows.
+            TAB => match head {
+                Some(_) => {
+                    l.head = None;
+                    if cur.is_none() {
+                        l.step(1, false, false);
+                    }
+                }
+                None => l.head_step(0),
+            },
+            0x25 | 0x27 if head.is_some() => l.head_step(if vk == 0x27 { 1 } else { -1 }),
+            0x24 | 0x23 if head.is_some() => l.head_step(if vk == 0x23 { 999 } else { -999 }),
+            0x0D | 0x20 if head.is_some() => self.sort_by(head.unwrap_or(0)),
+            0x28 | 27 if head.is_some() => {
+                l.head = None;
+                if vk == 0x28 {
+                    l.step(1, false, false);
+                }
+            }
+            0x26 | 0x21 | 0x22 if head.is_some() => {}
             0x26 => l.step(-1, shift, multi),
             0x28 => l.step(1, shift, multi),
             0x21 => l.step(-pg, shift, multi),
@@ -1878,6 +1919,12 @@ impl App {
             _ => return false,
         }
         FOCUS.with(|f| f.set(!matches!(vk, 27)));
+        if let Some(l) = self.list_mut() {
+            l.relayout();
+            if let Some(i) = l.focus.and_then(|k| l.row_of(k)).filter(|_| l.head.is_none()) {
+                l.reveal(i);
+            }
+        }
         self.inv_rect(self.body());
         self.sync_commands();
         true
