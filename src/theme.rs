@@ -29,6 +29,8 @@ pub struct Theme {
     pub nav_sel: Color,
     pub accent: Color,
     pub on_accent: Color,
+    pub link: Color,
+    pub link_hover: Color,
     /// Heat map levels, translucent so hover and selection show through.
     pub heat: [Color; 5],
     /// Column rules laid over a heat cell of each level.
@@ -110,6 +112,8 @@ impl Theme {
                 nav_sel: w(0.0605),
                 accent: p[1],
                 on_accent: c(0),
+                link: p[0],
+                link_hover: p[0],
                 heat: [heat(p[5], 0x2b), heat(p[5], 0x73), heat(p[5], 0xba), p[5], p[4]],
                 heat_line: [c(0x404040).alpha(0.515), c(0x4a4a4a).alpha(0.42), c(0x505050).alpha(0.37), c(0x525252).alpha(0.35), c(0x525252).alpha(0.35)],
                 rule: w(0.0875),
@@ -157,6 +161,8 @@ impl Theme {
                 nav_sel: k(0.0373),
                 accent: p[4],
                 on_accent: c(0xffffff),
+                link: p[5],
+                link_hover: p[6],
                 heat: [heat(p[1], 0x1f), heat(p[1], 0x54), heat(p[1], 0xa8), p[1], heat(p[2], 0xe0)],
                 heat_line: [k(0.06), k(0.08), k(0.08), k(0.08), k(0.08)],
                 rule: k(0.102),

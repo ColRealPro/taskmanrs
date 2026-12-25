@@ -47,6 +47,7 @@ pub enum Id {
     ResetFilter,
     ClearHistory,
     Card(u8),
+    Chev(u8),
     Combo(u8),
     SetCheck(u8),
     Link,
@@ -77,6 +78,23 @@ enum Tab {
     Users,
     Det,
     Svc,
+}
+/// Settings page elements, top to bottom.
+enum SE {
+    Head(&'static str),
+    /// `open` is set for expanders, `side` is what the combo box or button on the right says
+    Card { id: u8, glyph: &'static str, title: &'static str, desc: Vec<String>, open: Option<bool>, side: &'static str },
+    Check(u8, &'static str, &'static str),
+    /// Bottom edge of an expander starting at this y
+    End(i32),
+    Btn(Cmd, &'static str, &'static str),
+}
+/// An open combo box list.
+struct Drop {
+    items: Vec<(&'static str, Cmd)>,
+    sel: usize,
+    hot: usize,
+    r: Rect,
 }
 struct Button {
     glyph: &'static str,
@@ -124,6 +142,7 @@ pub struct App {
     wid: Vec<Widget>,
     overflow: Vec<Cmd>,
     pub dlg: Option<Dialog>,
+    drop: Option<Drop>,
     pub perf: PerfUi,
     pub modal: Vec<Modal>,
     pub active: bool,
@@ -147,7 +166,8 @@ pub struct App {
     app_icon: Option<crate::sys::icons::Pix>,
     icon_px: i32,
     open_users: HashSet<u64>,
-    cards: [bool; 4],
+    /// Settings expanders, all open to begin with
+    cards: [bool; 3],
     set_scroll: i32,
     set_h: i32,
     pub mouse: (i32, i32),
@@ -180,8 +200,8 @@ impl App {
         let flat = lists[0].sort != c::NAME;
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
-            overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
-            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
+            overflow: Vec::new(), dlg: None, drop: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
+            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
             dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
         }
     }
@@ -226,7 +246,7 @@ impl App {
         if !self.chrome() {
             return c;
         }
-        let h = self.d(51);
+        let h = self.d(if self.page == Page::Settings { 58 } else { 51 });
         Rect::new(c.x, c.y + h, c.w, (c.h - h).max(0))
     }
     fn band(&self) -> i32 {
@@ -474,12 +494,30 @@ impl App {
                 "expand" => self.cmd(Cmd::ExpandAll),
                 "replaced" => self.replaced = replace::State::On,
                 "replacing" => self.replacing = true,
-                "cards" => self.cards = [true; 4],
+                "cards" => self.cards = [n != 0; 3],
+                "drop" => self.combo(n as u8),
+                "key" => {
+                    self.key(n as u16, false, false, false);
+                }
                 "eco" => self.eco(),
                 "columns" => self.columns(),
                 "affinity" => self.affinity(),
                 "net" => self.net_details(),
                 "end" => self.end_task(false),
+                "dlg" => {
+                    // Dialogs that otherwise need something to have happened first
+                    let f = "C:\\Temp\\example.DMP".to_string();
+                    match n {
+                        0 => self.error("", 5),
+                        1 => self.error("", 6),
+                        2 => self.dump_done("Collecting process memory dump", f),
+                        3 => self.dump_wait("Collecting kernel memory dump", "Please wait while the live kernel dump is written to the file."),
+                        4 => self.show_dialog(Dialog::new("Collecting kernel memory dump", "The live memory dump was unsuccessful.\n\nMemory dump error code: NTSTATUS 0xC0000001", "Retry", "OK", |_, _| {})),
+                        5 => self.show_dialog(Dialog::new("Do you want to end the process tree of example.exe?", "If open programs or processes are associated with this process tree, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree", "Cancel", |_, _| {})),
+                        _ => self.error("", 87),
+                    }
+                }
+                "cmd" => self.cmd(match v { "reset" => Cmd::Reset, "message" => Cmd::Message, "connect" => Cmd::Connect, "disconnect" => Cmd::Disconnect, "signout" => Cmd::SignOut, "virt" => Cmd::Virt, "prio" => Cmd::Prio(0x20), _ => Cmd::None }),
                 "inactive" => self.active = false,
                 "keys" => v.split(',').filter_map(|k| k.parse().ok()).for_each(|k| {
                     self.key(k, false, false, false);
@@ -776,24 +814,118 @@ impl App {
         }
     }
 
-    fn set_cards(&self) -> Vec<(&'static str, Vec<(u8, &'static str, &'static str, &'static str, Vec<(u8, &'static str)>)>)> {
-        // (section, [(card, glyph, title, description, checkboxes)])
-        vec![
-            ("Appearance", vec![(0, "\u{E790}", "App theme", "Select which app theme to display", vec![])]),
+    fn set_page(&self) -> [(&'static str, Vec<(u8, &'static str, &'static str, &'static str, &'static [(u8, &'static str, &'static str)])>); 3] {
+        // (section, [(card, glyph, title, description, [(check box, label, tooltip)])])
+        [
+            ("Appearance", vec![(0, "\u{E790}", "App theme", "Select which app theme to display", &[])]),
             (
                 "General",
                 vec![
-                    (1, "\u{EB3B}", "Default start page", "Specify which page is visible when launching Task Manager", vec![]),
-                    (2, "\u{EC49}", "Real time update speed", "Choose how often to update the system resource usage report", vec![]),
-                    (3, "\u{EE40}", "Window management", "Specify default Task Manager window behavior", vec![(0, "Always on top"), (1, "Minimize on use"), (2, "Hide when minimized")]),
-                    (4, "\u{E71D}", "Other options", "Show full account name, show history for all processes, confirmation dialog settings", vec![(3, "Show full account name"), (4, "Show history for all processes"), (5, "Ask me before applying Efficiency mode")]),
-                    (8, "\u{E8AB}", "Replace Task Manager", if self.replaced == replace::State::On { "This app opens whenever Windows would open Task Manager" } else { "Open this app instead of the one that comes with Windows" }, vec![]),
+                    (1, "\u{EB3B}", "Default start page", "Specify which page is visible when launching Task Manager", &[]),
+                    (2, "\u{EC49}", "Real time update speed", "Choose how often to update the system resource usage report", &[]),
+                    (
+                        3,
+                        "\u{EE40}",
+                        "Window management",
+                        "Specify default Task Manager window behavior",
+                        &[
+                            (0, "Always on top", "Always show Task Manager on top of other open windows"),
+                            (1, "Minimize on use", "Minimize the Task Manager window when switch-to is used on the selected app"),
+                            (2, "Hide when minimized", "Minimize the Task Manager window to the system tray"),
+                        ],
+                    ),
+                    (
+                        4,
+                        "\u{E71D}",
+                        "Other options",
+                        "Show full account name, show history for all processes, confirmation dialog settings",
+                        &[
+                            (3, "Show full account name", "Display full account name in the Users page"),
+                            (4, "Show history for all processes", "Display history for all processes for which there is data available without filtering by store apps"),
+                            (5, "Ask me before applying Efficiency mode", "Display confirmation dialog before applying Efficiency mode"),
+                        ],
+                    ),
+                    (8, "\u{E8AB}", "Replace Task Manager", if self.replaced == replace::State::On { "This app opens whenever Windows would open Task Manager" } else { "Open this app instead of the one that comes with Windows" }, &[]),
                 ],
             ),
-            ("Advanced", vec![(5, "\u{EEA0}", "Live kernel memory dump options", "Abort if insufficient memory, capture Hypervisor pages, include nonessential pages, capture user pages", vec![(6, "Abort if insufficient memory"), (7, "Capture Hypervisor pages"), (8, "Include nonessential pages"), (9, "Capture user pages")])]),
-            ("Reset settings", vec![(6, "", "Reset all settings to default", "", vec![])]),
-            ("Feedback", vec![(7, "", "Send feedback", "", vec![])]),
+            (
+                "Advanced",
+                vec![(
+                    5,
+                    "\u{EEA0}",
+                    "Live kernel memory dump options",
+                    "Abort if insufficient memory, capture Hypervisor pages, include nonessential pages, capture user pages",
+                    &[
+                        (6, "Abort if insufficient memory", "Abort live kernel memory dump request if there is not sufficient memory availability"),
+                        (7, "Capture Hypervisor pages", "Include Hypervisor pages in a full live kernel memory dump"),
+                        (8, "Include nonessential pages", "Include nonessential Hypervisor pages in a full live kernel memory dump"),
+                        (9, "Capture user pages", "Include user-mode pages in a live kernel memory dump"),
+                    ],
+                )],
+            ),
         ]
+    }
+    /// What the settings page holds and where; also measures it for scrolling.
+    fn set_flow(&mut self) -> Vec<(Rect, SE)> {
+        let b = self.body();
+        let s = self.s;
+        let d = |v: i32| (v as f32 * s).round() as i32;
+        // The page has a one pixel border on its left.
+        let room = b.w - d(49);
+        let cw = room.min(d(1250));
+        let x = b.x + d(25) + (room - cw) / 2;
+        let y0 = b.y - self.set_scroll;
+        let mut y = y0;
+        let mut v = Vec::new();
+        for (sec, cards) in self.set_page() {
+            v.push((Rect::new(x, y, cw, d(19)), SE::Head(sec)));
+            y += d(29);
+            for (id, glyph, title, desc, checks) in cards {
+                let open = match id { 3 => Some(self.cards[0]), 4 => Some(self.cards[1]), 5 => Some(self.cards[2]), _ => None };
+                let side = match id {
+                    0 => ["Use system setting", "Light", "Dark"][self.st.theme.min(2) as usize],
+                    1 => PAGES[self.st.start_page.min(6) as usize].title(),
+                    2 => ["High", "Normal", "Low", "Paused"][self.st.speed.min(3) as usize],
+                    8 if self.replacing => "Checking",
+                    8 if self.replaced == replace::State::On => "Restore",
+                    8 => "Replace",
+                    _ => "",
+                };
+                let tw = cw - d(70 + 1) - if open.is_some() { d(44) } else { d(32 + 16 + 16) + self.side_w(id, side) };
+                let desc = self.tx.wrap_lines(desc, font::X12, tw.max(d(60)));
+                let h = d((19 + 16 * desc.len() as i32 + if id == 5 { 20 } else { 0 } + 30).max(69));
+                let top = y;
+                v.push((Rect::new(x, y, cw, h), SE::Card { id, glyph, title, desc, open, side }));
+                y += h;
+                if open == Some(true) {
+                    for (i, l, t) in checks {
+                        v.push((Rect::new(x, y, cw, d(48)), SE::Check(*i, l, t)));
+                        y += d(49);
+                    }
+                    y += d(1);
+                    v.push((Rect::new(x, top + h, cw, y - top - h), SE::End(top)));
+                }
+                y += d(8);
+            }
+            y += d(14);
+        }
+        for (t, c, l, tip) in [("Reset settings", Cmd::Reset, "Reset all settings to default", "Reset back to the default settings"), ("Feedback", Cmd::Feedback, "Send feedback", "Send feedback on Task Manager through Feedback Hub")] {
+            v.push((Rect::new(x, y, cw, d(19)), SE::Head(t)));
+            let w = self.tx.width(l, font::X14).ceil() as i32 + d(24);
+            v.push((Rect::new(x, y + d(36), w, d(32)), SE::Btn(c, l, tip)));
+            y += d(29 + 7 + 32 + 14);
+        }
+        self.set_h = y - y0 + d(83);
+        v
+    }
+    /// Width of the combo box or button on the right of a settings card.
+    fn side_w(&mut self, id: u8, t: &str) -> i32 {
+        let w = self.tx.width(t, font::X14).ceil() as i32;
+        if id == 8 { w + self.d(24) } else { (w + self.d(50)).max(self.d(130)) }
+    }
+    fn side_rect(&mut self, r: Rect, id: u8, t: &str) -> Rect {
+        let w = self.side_w(id, t);
+        Rect::new(r.r() - self.d(33) - w, r.y + (r.h - self.d(32) + 1) / 2, w, self.d(32))
     }
     fn check_val(&mut self, i: u8) -> &mut u32 {
         let s = &mut self.st;
@@ -801,45 +933,34 @@ impl App {
             0 => &mut s.on_top, 1 => &mut s.min_on_use, 2 => &mut s.hide_min, 3 => &mut s.full_name, 4 => &mut s.all_history, 5 => &mut s.ask_eco, 6 => &mut s.dump_abort, 7 => &mut s.dump_hv, 8 => &mut s.dump_noness, _ => &mut s.dump_user,
         }
     }
-    fn card_open(&self, id: u8) -> bool {
-        match id { 3 => self.cards[0], 4 => self.cards[1], 5 => self.cards[2], _ => false }
-    }
     fn layout_settings(&mut self) {
         let b = self.body();
-        let cw = (b.w - self.d(48)).min(self.d(1250));
-        let x = b.x + self.d(24);
-        let mut y = b.y + self.d(6) - self.set_scroll;
-        let y0 = y;
-        let clip = |r: Rect| r.inter(&b);
-        for (_, cards) in self.set_cards() {
-            y += self.d(30);
-            for (id, _, _, _, checks) in cards {
-                let r = Rect::new(x, y, cw, self.d(69));
-                match id {
-                    0..=2 => {
-                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16 + 150), r.y + self.d(18), self.d(150), self.d(32))), id: Id::Combo(id), on: true, tip: "" });
+        self.set_flow();
+        self.set_scroll = self.set_scroll.min(self.set_h - b.h).max(0);
+        for (r, e) in self.set_flow() {
+            let (q, id, tip) = match e {
+                SE::Card { id, open: Some(o), .. } => {
+                    self.wid.push(Widget { r: r.inter(&b), id: Id::Card(id), on: true, tip: "" });
+                    if id == 5 {
+                        let w = self.tx.width("Learn more", font::X12).ceil() as i32 + self.d(4);
+                        self.wid.push(Widget { r: Rect::new(r.x + self.d(70), r.b() - self.d(35), w, self.d(20)).inter(&b), id: Id::Link, on: true, tip: "" });
                     }
-                    6..=8 => {
-                        let bw = self.d(if id == 7 { 130 } else { 90 });
-                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16) - bw, r.y + self.d(18), bw, self.d(32))), id: Id::Cmd(card_cmd(id)), on: true, tip: "" });
-                    }
-                    _ => self.wid.push(Widget { r: clip(r), id: Id::Card(id), on: true, tip: "" }),
+                    (Rect::new(r.r() - self.d(41), r.y + (r.h - self.d(32) + 1) / 2, self.d(32), self.d(32)), Id::Chev(id), if o { "Hide all settings" } else { "Show all settings" })
                 }
-                y += self.d(69);
-                if self.card_open(id) {
-                    for (ci, _) in &checks {
-                        self.wid.push(Widget { r: clip(Rect::new(x + self.d(56), y, cw - self.d(72), self.d(48))), id: Id::SetCheck(*ci), on: true, tip: "" });
-                        y += self.d(48);
-                    }
+                SE::Card { id, side, .. } => (self.side_rect(r, id, side), if id == 8 { Id::Cmd(Cmd::ReplaceTm) } else { Id::Combo(id) }, ""),
+                SE::Check(i, l, t) => {
+                    let w = (self.tx.width(l, font::X14).ceil() as i32 + self.d(28)).max(self.d(120));
+                    (Rect::new(r.x + self.d(64), r.y + self.d(8), w, self.d(32)), Id::SetCheck(i), t)
                 }
-                y += self.d(4);
-            }
-            y += self.d(14);
-        }
-        self.set_h = y - y0 + self.d(83);
-        let max = (self.set_h - b.h).max(0);
-        if self.set_scroll > max {
-            self.set_scroll = max;
+                SE::Btn(c, _, t) => (r, Id::Cmd(c), t),
+                _ => continue,
+            };
+            let on = match id {
+                Id::SetCheck(8) => self.st.dump_hv != 0,
+                Id::Cmd(Cmd::Reset) => !self.st.is_default(),
+                _ => true,
+            };
+            self.wid.push(Widget { r: q.inter(&b), id, on, tip });
         }
     }
 
@@ -913,8 +1034,20 @@ impl App {
         if self.chrome() {
             self.draw_title(cx);
             self.draw_nav(cx);
-            self.draw_header(cx);
             let (c, l) = (self.content(), cx.d(1).max(1));
+            if self.page == Page::Settings {
+                // No pane here, just its outline on the bare window and a title that stays put.
+                let (l8, edge) = (cx.d(8) + l, Color::rgb(0).alpha(0.1));
+                cx.cv.with_clip(Rect::new(c.x - l, c.y - l, l8, l8), |cv| cv.round_stroke(Rect::new(c.x - l, c.y - l, l8 * 4, l8 * 4), l8 as f32, l as f32, edge));
+                cx.cv.fill(Rect::new(c.x - l + l8, c.y - l, c.w, l), edge);
+                cx.cv.fill(Rect::new(c.x - l, c.y - l + l8, l, cx.d(50) - l8 + l), edge);
+                let b = self.body();
+                let x = b.x + cx.d(24) + ((b.w - cx.d(49) - cx.d(1250)) / 2).max(0);
+                let base = c.y + cx.d(6) + cx.tx.metrics(font::X20S).0.round() as i32;
+                cx.tx.run(cx.cv, x as f32 + 0.5 * cx.s, base, "Settings", font::X20S, th.text);
+            } else {
+                self.draw_header(cx);
+            }
             cx.cv.fill(Rect::new(c.x - l, c.y + cx.d(50), l, c.h), Color::rgb(0).alpha(0.1));
         }
         let b = self.body();
@@ -925,6 +1058,7 @@ impl App {
                 self.draw_body(&mut c2, b);
             });
         }
+        self.draw_drop(cx);
         if let Some(d) = &mut self.dlg {
             d.paint(cx, win);
         }
@@ -1074,7 +1208,7 @@ impl App {
                 }
                 return;
             }
-            Page::Settings => return self.draw_settings(cx, b),
+            Page::Settings => return self.draw_settings(cx),
             _ => {}
         }
         let band = self.band();
@@ -1131,85 +1265,86 @@ impl App {
             }
         }
     }
-    fn draw_settings(&mut self, cx: &mut Cx, b: Rect) {
+    fn draw_settings(&mut self, cx: &mut Cx) {
         let th = cx.th;
-        cx.cv.fill(b, th.bg);
-        let cw = (b.w - cx.d(48)).min(cx.d(1250));
-        let x = b.x + cx.d(24);
-        let mut y = b.y + cx.d(6) - self.set_scroll;
-        let rad = 4.0 * cx.s;
-        for (sec, cards) in self.set_cards() {
-            cx.tx.draw(cx.cv, Rect::new(x, y, cw, cx.d(28)), sec, font::X14S, th.text, Al::L);
-            y += cx.d(30);
-            for (id, glyph, title, desc, checks) in cards {
-                let open = self.card_open(id);
-                let full = cx.d(69) + if open { checks.len() as i32 * cx.d(48) } else { 0 };
-                let r = Rect::new(x, y, cw, cx.d(69));
-                let all = Rect::new(x, y, cw, full);
-                let hot = self.hot == Id::Card(id);
-                cx.cv.round(all, rad, th.card);
-                if hot {
-                    cx.cv.round(r, rad, th.card);
-                }
-                cx.cv.round_stroke(all, rad, cx.s, if th.dark { Color::rgb(0x101010) } else { th.card_line });
-                let mut tx = r.x + cx.d(16);
-                if !glyph.is_empty() {
-                    cx.tx.draw(cx.cv, Rect::new(tx, r.y, cx.d(20), r.h), glyph, font::I20, th.text, Al::C);
-                    tx += cx.d(40);
-                }
-                let tw = r.r() - tx - cx.d(190);
-                if desc.is_empty() {
-                    cx.tx.draw(cx.cv, Rect::new(tx, r.y, tw, r.h), title, font::X14, th.text, Al::L);
-                } else {
-                    cx.tx.draw(cx.cv, Rect::new(tx, r.y + cx.d(15), tw, cx.d(20)), title, font::X14, th.text, Al::L);
-                    let dw = if checks.is_empty() { tw } else { tw + cx.d(130) };
-                    cx.tx.draw(cx.cv, Rect::new(tx, r.y + cx.d(36), dw, cx.d(16)), desc, font::X12, th.dim, Al::L);
-                }
-                match id {
-                    0..=2 => {
-                        let q = Rect::new(r.r() - cx.d(166), r.y + cx.d(18), cx.d(150), cx.d(32));
-                        let v = match id {
-                            0 => ["Use system setting", "Light", "Dark"][self.st.theme.min(2) as usize],
-                            1 => PAGES[self.st.start_page.min(6) as usize].title(),
-                            _ => ["High", "Normal", "Low", "Paused"][self.st.speed.min(3) as usize],
-                        };
-                        cx.cv.round(q, rad, if self.hot == Id::Combo(id) { th.ctl_hover } else { th.ctl });
-                        cx.cv.round_stroke(q, rad, cx.s, th.ctl_line);
-                        cx.tx.draw(cx.cv, q.inset(cx.d(11), 0, cx.d(30), 0), v, font::X14, th.text, Al::L);
-                        cx.tx.draw(cx.cv, Rect::new(q.r() - cx.d(28), q.y, cx.d(20), q.h), "\u{E70D}", font::I10, th.dim, Al::C);
-                    }
-                    6..=8 => {
-                        let bw = cx.d(if id == 7 { 130 } else { 90 });
-                        let q = Rect::new(r.r() - cx.d(16) - bw, r.y + cx.d(18), bw, cx.d(32));
-                        let i = Id::Cmd(card_cmd(id));
-                        let label = match id {
-                            6 => "Reset",
-                            7 => "Give feedback",
-                            _ if self.replacing => "Checking",
-                            _ if self.replaced == replace::State::On => "Restore",
-                            _ => "Replace",
-                        };
-                        dialog::button(cx, q, label, false, true, self.hot == i, self.down == i, false);
-                    }
-                    _ => {
-                        cx.tx.draw(cx.cv, Rect::new(r.r() - cx.d(44), r.y, cx.d(32), r.h), if open { "\u{E70E}" } else { "\u{E70D}" }, font::I12, th.text, Al::C);
-                    }
-                }
-                y += cx.d(69);
-                if open {
-                    for (ci, label) in checks {
-                        cx.cv.fill(Rect::new(x + 1, y, cw - 2, cx.d(1)), if th.dark { Color::rgb(0x101010) } else { th.card_line });
-                        let v = *self.check_val(ci) != 0;
-                        dialog::checkbox(cx, Rect::new(x + cx.d(56), y, cw - cx.d(72), cx.d(48)), label, v, self.hot == Id::SetCheck(ci), true);
-                        y += cx.d(48);
-                    }
-                }
-                y += cx.d(4);
+        let (l, rad) = (cx.d(1).max(1), 4.0 * cx.s);
+        let sec = dialog::ink(th, 2);
+        for (r, e) in self.set_flow() {
+            if !cx.cv.visible(r) {
+                continue;
             }
-            y += cx.d(14);
+            match e {
+                SE::Head(t) => cx.tx.draw_top(cx.cv, r, t, font::X14S, th.text, Al::L),
+                SE::Card { id, glyph, title, desc, open, side } => {
+                    let k = if open == Some(true) { 0.0 } else { 1.0 };
+                    let inner = rad - l as f32;
+                    cx.cv.round4(r.inset(l, l, l, l), [inner, inner, inner * k, inner * k], th.card);
+                    if k == 0.0 {
+                        cx.cv.with_clip(r.inset(0, 0, 0, l), |cv| cv.round_stroke(r.inset(0, 0, 0, -r.h), rad, l as f32, th.card_line));
+                        cx.cv.fill(Rect::new(r.x, r.b() - l, r.w, l), th.card_line);
+                    } else {
+                        cx.cv.round_stroke(r, rad, l as f32, th.card_line);
+                    }
+                    cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(25), r.y + (r.h - cx.d(20)) / 2 + l, cx.d(20), cx.d(20)), glyph, font::I20, th.text, Al::C);
+                    let n = desc.len() as i32;
+                    let tall = cx.d(19 + 16 * n + if id == 5 { 20 } else { 0 });
+                    let (x, w) = (r.x + cx.d(70), r.w);
+                    let mut y = r.y + (r.h - tall) / 2;
+                    cx.tx.draw_top(cx.cv, Rect::new(x, y, w, cx.d(19)), title, font::X14, th.text, Al::L);
+                    y += cx.d(19);
+                    for t in &desc {
+                        cx.tx.draw_top(cx.cv, Rect::new(x, y, w, cx.d(16)), t, font::X12, sec, Al::L);
+                        y += cx.d(16);
+                    }
+                    if id == 5 {
+                        if let Some(w) = self.wid.iter().find(|w| w.id == Id::Link) {
+                            dialog::link(cx, Rect::new(x, y, w.r.w, cx.d(20)), "Learn more", font::X12, self.hot == Id::Link, self.down == Id::Link);
+                        }
+                    }
+                    let q = self.side_rect(r, id, side);
+                    let i = if open.is_some() { Id::Chev(id) } else if id == 8 { Id::Cmd(Cmd::ReplaceTm) } else { Id::Combo(id) };
+                    let (hot, down) = (self.hot == i, self.down == i);
+                    if let Some(o) = open {
+                        let q = Rect::new(r.r() - cx.d(41), r.y + (r.h - cx.d(32) + 1) / 2, cx.d(32), cx.d(32));
+                        dialog::chevron(cx, q, o, hot, down);
+                    } else if id == 8 {
+                        dialog::button(cx, q, side, false, true, hot, down, false);
+                    } else {
+                        dialog::combo(cx, q, side, hot, down);
+                    }
+                }
+                SE::Check(i, t, _) => {
+                    cx.cv.fill(r.inset(l, 0, l, 0), th.card);
+                    let v = *self.check_val(i) != 0;
+                    let id = Id::SetCheck(i);
+                    let on = i != 8 || self.st.dump_hv != 0;
+                    dialog::checkbox(cx, Rect::new(r.x + cx.d(64), r.y + cx.d(8), r.w - cx.d(72), cx.d(32)), t, v, self.hot == id, self.down == id, on);
+                }
+                SE::End(top) => cx.cv.with_clip(r, |cv| cv.round_stroke(Rect::new(r.x, top, r.w, r.b() - top), rad, l as f32, th.card_line)),
+                SE::Btn(c, t, _) => {
+                    let id = Id::Cmd(c);
+                    let on = self.wid.iter().any(|w| w.id == id && w.on);
+                    dialog::button(cx, r, t, false, on, self.hot == id, self.down == id, false);
+                }
+            }
         }
-        if let Some(t) = self.set_thumb() {
-            bar_thumb(cx, t, false, matches!(self.drag, Drag::SetBar(_)));
+        if let Some(t) = self.set_thumb().filter(|_| self.body().has(self.mouse.0, self.mouse.1) || self.drag != Drag::None) {
+            bar_thumb(cx, t, false, t.x <= self.mouse.0);
+        }
+    }
+    fn draw_drop(&self, cx: &mut Cx) {
+        let (Some(p), th) = (&self.drop, cx.th) else { return };
+        dialog::flyout(cx, p.r);
+        for (i, (t, _)) in p.items.iter().enumerate() {
+            let q = Rect::new(p.r.x + cx.d(6), p.r.y + cx.d(7 + 37 * i as i32), p.r.w - cx.d(12), cx.d(33));
+            let sel = i == p.sel;
+            if sel || i == p.hot {
+                cx.cv.round(q, 3.0 * cx.s, if sel && i != p.hot { th.nav_sel } else { th.nav_hover });
+            }
+            if sel {
+                cx.cv.round(Rect::new(q.x + cx.d(1), q.y + cx.d(9), cx.d(3), cx.d(16)), 1.5 * cx.s, th.accent);
+            }
+            cx.tx.draw_top(cx.cv, Rect::new(q.x + cx.d(12), q.y + cx.d(6), q.w, cx.d(19)), t, font::X14, th.text, Al::L);
         }
     }
     fn set_thumb(&self) -> Option<Rect> {
@@ -1244,6 +1379,7 @@ impl App {
         let mut tip = String::new();
         if let Some(d) = &mut self.dlg {
             let h = d.hit(x, y, self.s);
+            tip += d.tip(h);
             if h != d.hot {
                 d.hot = h;
                 let r = d.rect;
@@ -1322,6 +1458,15 @@ impl App {
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
         let s = self.s;
+        if self.drop.is_some() {
+            let i = self.drop_at(x, y);
+            if let Some(p) = self.drop.as_mut().filter(|p| i.is_some_and(|i| i != p.hot)) {
+                p.hot = i.unwrap_or(0);
+                let r = p.r;
+                self.inv_rect(r);
+            }
+            return;
+        }
         match self.drag {
             Drag::Bar(h, off) => {
                 if let Some(l) = self.list_mut() {
@@ -1380,7 +1525,7 @@ impl App {
             }
             Drag::Input(i) => {
                 if let Some(d) = &mut self.dlg {
-                    let r = d.input_rect(i);
+                    let r = d.input_rect(i, s);
                     d.inputs[i].1.click(&mut self.tx, (x - r.x) as f32 - 11.0 * s, font::X14, true);
                     self.inv_rect(r);
                 }
@@ -1433,11 +1578,17 @@ impl App {
             l.relayout();
         }
         let s = self.s;
+        if self.drop.as_ref().is_some_and(|p| !p.r.has(x, y)) {
+            return self.drop_pick(None);
+        }
+        if self.drop.is_some() {
+            return;
+        }
         if let Some(d) = &mut self.dlg {
             let h = d.hit(x, y, s);
             d.down = h;
             if let Part::Input(i) = h {
-                let r = d.input_rect(i);
+                let r = d.input_rect(i, s);
                 d.inputs.iter_mut().enumerate().for_each(|(k, t)| t.1.focus = k == i);
                 d.inputs[i].1.click(&mut self.tx, (x - r.x) as f32 - 11.0 * s, font::X14, shift);
                 self.drag = Drag::Input(i);
@@ -1549,6 +1700,12 @@ impl App {
     }
     pub fn mouse_up(&mut self, x: i32, y: i32) {
         let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if self.drop.is_some() {
+            if let Some(i) = self.drop_at(x, y) {
+                self.drop_pick(Some(i));
+            }
+            return;
+        }
         if let Some(d) = &mut self.dlg {
             let h = d.hit(x, y, self.s);
             let was = std::mem::take(&mut d.down);
@@ -1556,8 +1713,10 @@ impl App {
                 match h {
                     Part::Primary if d.enabled() => return self.close_dialog(true),
                     Part::Close => return self.close_dialog(false),
+                    Part::Link | Part::Copy => return self.dialog_part(h),
                     p => d.toggle(p),
                 }
+                d.layout(&mut self.tx, Rect::new(0, 0, self.w, self.h), self.s);
             }
             let r = d.rect;
             self.inv_rect(r);
@@ -1629,21 +1788,24 @@ impl App {
             Id::Cmd(c) => self.cmd(c),
             Id::More => self.more_menu(),
             Id::ClearHistory => self.cmd(Cmd::ClearHistory),
-            Id::Card(i) => {
+            Id::Card(i) | Id::Chev(i) => {
                 let k = match i { 3 => 0, 4 => 1, _ => 2 };
                 self.cards[k] = !self.cards[k];
                 self.layout();
                 self.inv_rect(self.body());
             }
             Id::Combo(i) => self.combo(i),
+            Id::Link => self.shell(None, "https://go.microsoft.com/fwlink/?linkid=2289845", ""),
             Id::SetCheck(i) => {
                 *self.check_val(i) ^= 1;
                 self.dirty = true;
                 match i {
                     0 => crate::win::set_topmost(self.hwnd, self.st.on_top != 0),
                     4 => self.hist_rows(),
+                    7 if self.st.dump_hv == 0 => self.st.dump_noness = 0,
                     _ => {}
                 }
+                self.layout();
                 self.inv_rect(self.body());
             }
             _ => {}
@@ -1660,8 +1822,11 @@ impl App {
     pub fn wheel(&mut self, x: i32, y: i32, delta: i32, horiz: bool) {
         let px = (delta as f32 / 120.0 * 84.0 * self.s) as i32;
         let s = self.s;
+        if self.drop.is_some() {
+            return;
+        }
         if let Some(d) = &mut self.dlg {
-            d.wheel(px, s);
+            d.wheel(px);
             let r = d.rect;
             self.inv_rect(r);
             return;
@@ -1747,6 +1912,25 @@ impl App {
     /// Returns true when handled.
     pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
         const TAB: u16 = 9;
+        if let Some(p) = &mut self.drop {
+            match vk {
+                0x26 => p.hot = p.hot.saturating_sub(1),
+                0x28 => p.hot = (p.hot + 1).min(p.items.len() - 1),
+                13 | 32 => {
+                    let i = p.hot;
+                    self.drop_pick(Some(i));
+                    return true;
+                }
+                27 | TAB => {
+                    self.drop_pick(None);
+                    return true;
+                }
+                _ => return true,
+            }
+            let r = p.r;
+            self.inv_rect(r);
+            return true;
+        }
         if let Some(d) = &mut self.dlg {
             let r = d.rect;
             if let Some(t) = d.inputs.iter_mut().find(|t| t.1.focus) {
@@ -1758,23 +1942,40 @@ impl App {
             }
             match vk {
                 13 => {
-                    let ok = d.focus == 0 && d.primary.is_some();
-                    if !ok || d.enabled() {
+                    if matches!(d.focus, Part::Link | Part::Copy) {
+                        let p = d.focus;
+                        self.dialog_part(p);
+                        return true;
+                    }
+                    let ok = d.focus != Part::Close && d.primary.is_some();
+                    if (!ok || d.enabled()) && !(d.close.is_empty() && !ok) {
                         self.close_dialog(ok);
                     }
                 }
-                27 => self.close_dialog(false),
-                TAB | 0x25 | 0x27 => {
+                27 if !d.close.is_empty() => self.close_dialog(false),
+                TAB => {
                     FOCUS.with(|f| f.set(true));
-                    d.focus ^= 1;
-                    if let Some(i) = d.inputs.iter().position(|t| t.1.focus) {
-                        d.inputs[i].1.focus = false;
-                        if let Some(n) = d.inputs.get_mut(i + 1) {
-                            n.1.focus = true;
+                    d.step(shift, self.s);
+                }
+                0x25 | 0x27 if matches!(d.focus, Part::List(_)) => {
+                    if let Part::List(i) = d.focus {
+                        if d.tree && d.list[i].shut != (vk == 0x25) {
+                            d.toggle(Part::Arrow(i));
+                            d.layout(&mut self.tx, Rect::new(0, 0, self.w, self.h), self.s);
                         }
                     }
                 }
-                32 if d.check.is_some() => d.toggle(Part::Check),
+                32 => match d.focus {
+                    Part::Primary | Part::Close => {
+                        let ok = d.focus == Part::Primary;
+                        self.close_dialog(ok);
+                    }
+                    Part::Link | Part::Copy => {
+                        let p = d.focus;
+                        self.dialog_part(p);
+                    }
+                    p => d.toggle(p),
+                },
                 _ => return false,
             }
             self.inv_rect(r);
@@ -1956,14 +2157,36 @@ impl App {
         self.popup(v, at);
     }
     fn combo(&mut self, i: u8) {
-        let r = |t: &str, c: Cmd, on: bool| MI::check(t, c, on);
-        let v = match i {
-            0 => ["Use system setting", "Light", "Dark"].iter().enumerate().map(|(k, t)| r(t, Cmd::Theme(k as u8), self.st.theme == k as u32)).collect(),
-            1 => PAGES.iter().enumerate().map(|(k, p)| r(p.title(), Cmd::StartPage(k as u8), self.st.start_page == k as u32)).collect(),
-            _ => ["High", "Normal", "Low", "Paused"].iter().enumerate().map(|(k, t)| r(t, Cmd::Speed(k as u8), self.st.speed == k as u32)).collect(),
+        let items: Vec<(&'static str, Cmd)> = match i {
+            0 => ["Use system setting", "Light", "Dark"].iter().enumerate().map(|(k, t)| (*t, Cmd::Theme(k as u8))).collect(),
+            1 => PAGES.iter().enumerate().map(|(k, p)| (p.title(), Cmd::StartPage(k as u8))).collect(),
+            _ => ["High", "Normal", "Low", "Paused"].iter().enumerate().map(|(k, t)| (*t, Cmd::Speed(k as u8))).collect(),
         };
-        let at = self.wid.iter().find(|w| w.id == Id::Combo(i)).map(|w| (w.r.x, w.r.b()));
-        self.popup(v, at);
+        let sel = [self.st.theme, self.st.start_page, self.st.speed][i.min(2) as usize].min(items.len() as u32 - 1) as usize;
+        let Some(q) = self.wid.iter().find(|w| w.id == Id::Combo(i)).map(|w| w.r) else { return };
+        let w = items.iter().map(|t| self.tx.width(t.0, font::X14).ceil() as i32).max().unwrap_or(0);
+        // The box shrinks to its minimum while open, and the list lies over it with the chosen item in place.
+        let w = (w + self.d(36)).max(self.d(130));
+        let h = self.d(37 * items.len() as i32 + 10);
+        let x = (q.r() - self.d(130)).min(self.w - w).max(0);
+        let y = (q.y - self.d(7 + 37 * sel as i32)).min(self.h - h).max(0);
+        self.drop = Some(Drop { items, sel, hot: sel, r: Rect::new(x, y, w, h) });
+        self.set_tip(String::new());
+        self.inv();
+    }
+    /// Which entry of the open list is at this point.
+    fn drop_at(&self, x: i32, y: i32) -> Option<usize> {
+        let p = self.drop.as_ref().filter(|p| p.r.has(x, y))?;
+        let i = (y - p.r.y - self.d(5)) / self.d(37);
+        (i >= 0 && (i as usize) < p.items.len()).then_some(i as usize)
+    }
+    fn drop_pick(&mut self, i: Option<usize>) {
+        let Some(p) = self.drop.take() else { return };
+        self.inv();
+        if let Some(i) = i.filter(|i| *i != p.sel) {
+            self.cmd(p.items[i].1);
+        }
+        self.layout();
     }
     fn engine_menu(&mut self, k: usize) {
         let (Some(s), Res::Gpu(l)) = (&self.snap, self.perf.sel) else { return };
@@ -2195,9 +2418,6 @@ impl App {
         if let Some(i) = d.inputs.first_mut() {
             i.1.focus = true;
         }
-        if d.width == 0 {
-            d.width = 440;
-        }
         d.layout(&mut self.tx, Rect::new(0, 0, self.w, self.h), self.s);
         self.dlg = Some(d);
         self.inv();
@@ -2205,20 +2425,28 @@ impl App {
     pub fn close_dialog(&mut self, ok: bool) {
         if let Some(mut d) = self.dlg.take() {
             self.inv();
-            if ok {
-                if let Some(f) = d.done.take() {
-                    f(self, &d);
-                }
+            self.set_tip(String::new());
+            if let Some(f) = if ok { d.done.take() } else { d.cancel.take() } {
+                f(self, &d);
             }
         }
     }
-    pub fn error(&mut self, title: &str, code: u32) {
-        let msg = match code {
-            5 if !self.elevated => "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".to_string(),
-            5 => "Access denied.".into(),
-            c => win_err(c),
+    fn dialog_part(&mut self, p: Part) {
+        let Some(d) = &self.dlg else { return };
+        if let (Part::Link, Some((_, u))) = (p, d.hint) {
+            self.shell(None, u, "");
+        } else if let (Part::Copy, Some(t)) = (p, &d.copy) {
+            set_clipboard(t);
+        }
+    }
+    /// `_what` names the failed action; the window itself does not say it.
+    pub fn error(&mut self, _what: &str, code: u32) {
+        let (t, m) = match code {
+            5 if !self.elevated => ("Access denied.", "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".into()),
+            87 => ("The operation could not be completed.", "The operation is not valid for this process.".into()),
+            c => ("The operation could not be completed.", win_err(c)),
         };
-        self.show_dialog(Dialog::info(title, &["The operation could not be completed.", &msg]));
+        self.show_dialog(Dialog::error(t, &m));
     }
     fn end(&mut self, pids: Vec<u32>, tree: bool) {
         let mut all = pids.clone();
@@ -2260,17 +2488,13 @@ impl App {
             return;
         }
         if t.pids.iter().any(|p| actions::critical(*p)) {
-            let mut d = Dialog::new(
+            return self.show_dialog(Dialog::new(
                 &format!("Do you want to end the system process '{}'?", t.name),
-                &["Ending this process will cause Windows to become unusable or shut down, causing you to lose any data hasn't been saved. Are you sure you want to continue?"],
+                "Ending this process will cause Windows to become unusable or shut down, causing you to lose any data hasn't been saved. Are you sure you want to continue?",
                 "Shut down",
                 "Cancel",
                 move |a, _| a.end(t.pids, tree),
-            );
-            d.check = Some(("Abandon unsaved data and shut down.".into(), false));
-            d.need_check = true;
-            d.focus = 1;
-            return self.show_dialog(d);
+            ));
         }
         if self.page != Page::Details {
             return self.end(t.pids, tree);
@@ -2282,7 +2506,7 @@ impl App {
             (true, false) => ("Do you want to end the selected processes?".into(), "If open programs are associated with the selected processes, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process"),
             (true, true) => ("Do you want to end the selected process trees?".into(), "If open programs or processes are associated with the selected process trees, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree"),
         };
-        self.show_dialog(Dialog::new(&a, &[b], c, "Cancel", move |x, _| x.end(t.pids, tree)));
+        self.show_dialog(Dialog::new(&a, b, c, "Cancel", move |x, _| x.end(t.pids, tree)));
     }
     fn set_eco(&mut self, t: Target) {
         let mut err = None;
@@ -2303,8 +2527,8 @@ impl App {
         }
         let mut d = Dialog::new(
             &format!("Do you want to turn on Efficiency mode for '{}'?", t.name),
-            &["Efficiency mode will lower process priority and improve power efficiency but may cause instability for certain processes. Do you want to continue?"],
-            "Turn on Efficiency mode",
+            "Efficiency mode will lower process priority and improve power efficiency but may cause instability for certain processes. Do you want to continue?",
+            "OK",
             "Cancel",
             move |a, d| {
                 if d.check.as_ref().is_some_and(|c| c.1) {
@@ -2322,14 +2546,14 @@ impl App {
         match actions::affinity(t.pid) {
             Err(e) => self.error("Unable to access or set process affinity", e),
             Ok((g, m, sys)) => {
-                let mut list = vec![Check { label: "<All Processors>".into(), on: m == sys, id: 0, indent: 0 }];
+                let mut list = vec![Check { label: "All Processors".into(), on: m == sys, ..Default::default() }];
                 for i in 0..64 {
                     if sys >> i & 1 == 1 {
-                        list.push(Check { label: if g > 0 { format!("CPU {i} (Group {g})") } else { format!("CPU {i}") }, on: m >> i & 1 == 1, id: 1 << i, indent: 0 });
+                        list.push(Check { label: if g > 0 { format!("CPU {i} (Group {g})") } else { format!("CPU {i}") }, on: m >> i & 1 == 1, id: 1 << i, ..Default::default() });
                     }
                 }
                 let pid = t.pid;
-                let mut d = Dialog::new("Processor affinity", &[&format!("Which processors are allowed to run \"{}\"?", t.image)], "OK", "Cancel", move |a, d| {
+                let mut d = Dialog::new("Processor affinity", &format!("Which processors are allowed to run \"{}\"?", t.image), "OK", "Cancel", move |a, d| {
                     let m = d.list.iter().filter(|c| c.on).fold(0, |m, c| m | c.id as usize);
                     if let Err(e) = actions::set_affinity(pid, m) {
                         a.error("Unable to access or set process affinity", e);
@@ -2344,8 +2568,8 @@ impl App {
     }
     fn columns(&mut self) {
         let Some(l) = self.list() else { return };
-        let list = l.defs.iter().filter(|d| d.id != l.defs[0].id).map(|d| Check { label: d.title.into(), on: l.cols.iter().any(|c| c.id == d.id && c.on), id: d.id as u64, indent: 0 }).collect();
-        let mut d = Dialog::new("Select columns", &["Select the columns that will appear on the table."], "OK", "Cancel", |a, d| {
+        let list = l.defs.iter().filter(|d| d.id != l.defs[0].id).map(|d| Check { label: d.title.into(), on: l.cols.iter().any(|c| c.id == d.id && c.on), id: d.id as u64, ..Default::default() }).collect();
+        let mut d = Dialog::new("Select columns", "Select the columns that will appear on the table.", "OK", "Cancel", |a, d| {
             if let Some(l) = a.list_mut() {
                 for k in &d.list {
                     if let Some(c) = l.cols.iter_mut().find(|c| c.id as u64 == k.id) {
@@ -2371,9 +2595,9 @@ impl App {
             let mut list: Vec<Check> = Vec::new();
             let others: Vec<u32> = v.iter().flat_map(|n| n.chain.iter().map(|c| c.0)).filter(|p| *p != pid).collect();
             for n in v.iter().filter(|n| !n.chain.is_empty()) {
-                list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(n.pid), n.pid, n.tid), on: false, id: n.pid as u64, indent: 0 });
+                list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(n.pid), n.pid, n.tid), id: n.pid as u64, ..Default::default() });
                 for (k, c) in n.chain.iter().enumerate() {
-                    list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(c.0), c.0, c.1), on: false, id: c.0 as u64, indent: k as i32 + 1 });
+                    list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(c.0), c.0, c.1), id: c.0 as u64, indent: k as i32 + 1, ..Default::default() });
                 }
             }
             let msg = if v.iter().any(|n| n.cycle) {
@@ -2391,54 +2615,64 @@ impl App {
             } else {
                 format!("{name} is running normally.")
             };
-            let mut d = if list.is_empty() {
-                Dialog::info("Analyze wait chain", &[&msg])
-            } else {
-                let mut d = Dialog::new("Analyze wait chain", &["The analyze wait chain tree shows which processes (root nodes in the tree) are using, or waiting to use, a resource that is being used by another process (child nodes in the tree) and is required for the selected process to continue.", &msg], "End process", "Cancel", |a, d| {
-                    let mut p: Vec<u32> = d.list.iter().filter(|c| c.on).map(|c| c.id as u32).collect();
-                    p.dedup();
-                    a.end(p, false);
-                });
-                d.list = list;
-                d.need_list = true;
-                d
-            };
-            d.width = 520;
+            let mut d = Dialog::new("Analyze wait chain", &msg, "End process", "Cancel", |a, d| {
+                let mut p: Vec<u32> = d.list.iter().filter(|c| c.on).map(|c| c.id as u32).collect();
+                p.sort_unstable();
+                p.dedup();
+                a.end(p, false);
+            });
+            d.hint = Some((
+                "The analyze wait chain tree shows which processes (root nodes in the tree) are using, or waiting to use, a resource that is being used by another process (child nodes in the tree) and is required for the selected process to continue.",
+                "https://go.microsoft.com/fwlink/?LinkID=136333",
+            ));
+            d.list = list;
+            d.tree = true;
+            d.need_list = true;
             a.show_dialog(d);
         });
     }
-    fn dump_done(&mut self, r: Result<String, String>) {
-        self.dlg = None;
-        match r {
-            Ok(p) => {
-                let q = p.clone();
-                let mut d = Dialog::new("Collecting process memory dump", &["The file has been successfully created.", &format!("The file is located at \"{p}\"")], "Open file location", "OK", move |a, _| a.open_loc(q));
-                d.width = 480;
-                self.show_dialog(d);
-            }
-            Err(e) => self.show_dialog(Dialog::info("Dump process", &["The operation could not be completed.", &e])),
-        }
+    /// Asks a running dump to stop; its result then replaces the dialog.
+    fn dump_wait(&mut self, title: &str, body: &str) {
+        actions::cancel_dump(false);
+        let mut d = Dialog::info(title, body, "Cancel");
+        d.busy = true;
+        d.cancel = Some(Box::new(|_, _| actions::cancel_dump(true)));
+        self.show_dialog(d);
+    }
+    fn dump_done(&mut self, title: &'static str, p: String) {
+        let q = p.clone();
+        let mut d = Dialog::new(title, &format!("The file has been successfully created.\n\nThe file is located at \"{p}\""), "Open file location", "OK", move |a, _| a.open_loc(q));
+        d.copy = Some(p);
+        self.show_dialog(d);
     }
     fn dump(&mut self) {
         let Some(t) = self.target() else { return };
-        let mut d = Dialog::info("Collecting process memory dump", &["Please wait while the process is written to the file."]);
-        d.busy = true;
-        d.close = String::new();
-        self.show_dialog(d);
+        const T: &str = "Collecting process memory dump";
+        self.dump_wait(T, "Please wait while the process is written to the file.");
         let (pid, img) = (t.pid, t.image);
-        let el = self.elevated;
-        self.eng.job(move || actions::dump(pid, &img), move |a, r| {
-            a.dump_done(r.map_err(|e| if e == 5 && !el { "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".into() } else { win_err(e) }))
+        self.eng.job(move || actions::dump(pid, &img), |a, r| {
+            a.dlg = None;
+            match r {
+                Ok(p) => a.dump_done(T, p),
+                Err(1223) => a.inv(),
+                Err(e) => a.error("Dump process", e),
+            }
         });
     }
     fn kernel_dump(&mut self, stacks: bool) {
         let s = &self.st;
         let o = actions::KDump { stacks_only: stacks, abort_on_pressure: s.dump_abort != 0, hypervisor: s.dump_hv != 0, nonessential: s.dump_noness != 0, user: s.dump_user != 0 };
-        let mut d = Dialog::info("Collecting kernel memory dump", &["Please wait while the live kernel dump is written to the file."]);
-        d.busy = true;
-        d.close = String::new();
-        self.show_dialog(d);
-        self.eng.job(move || actions::kernel_dump(o), |a, r| a.dump_done(r));
+        const T: &str = "Collecting kernel memory dump";
+        self.dump_wait(T, "Please wait while the live kernel dump is written to the file.");
+        self.eng.job(move || actions::kernel_dump(o), move |a, r| {
+            a.dlg = None;
+            match r {
+                Ok(p) => a.dump_done(T, p),
+                Err((actions::Fail::Cancelled, _)) => a.show_dialog(Dialog::info(T, "The live memory dump was cancelled.", "OK")),
+                Err((actions::Fail::Denied, e)) => a.show_dialog(Dialog::info(T, &format!("The live memory dump could not be performed.\n\n{e}"), "OK")),
+                Err((actions::Fail::Other, e)) => a.show_dialog(Dialog::new(T, &format!("The live memory dump was unsuccessful.\n\n{e}"), "Retry", "OK", move |a, _| a.kernel_dump(stacks))),
+            }
+        });
     }
     fn open_loc(&mut self, p: String) {
         self.eng.job(move || actions::open_location(&p), |a, r| {
@@ -2592,14 +2826,9 @@ impl App {
             }
             Cmd::Debug => {
                 let Some(t) = self.target() else { return };
-                let img = t.image.clone();
-                let mut d = Dialog::new(&format!("Do you want to debug '{img}'?"), &["Attaching a debugger may result in loss of data."], "Debug", "Cancel", move |a, _| {
-                    if let Err(e) = actions::debug(t.pid) {
-                        a.error("Unable to attach debugger", e);
-                    }
-                });
-                d.focus = 1;
-                self.show_dialog(d);
+                if let Err(e) = actions::debug(t.pid) {
+                    self.error("Unable to attach debugger", e);
+                }
             }
             Cmd::Dump => self.dump(),
             Cmd::KDumpFull => self.kernel_dump(false),
@@ -2615,7 +2844,7 @@ impl App {
                 let on = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt) == Some(Virt::Enabled);
                 self.show_dialog(Dialog::new(
                     &format!("Do you want to change virtualization for '{}'?", t.image),
-                    &["Changing virtualization for a process may lead to undesired results including loss of data. You should do this only for debugging."],
+                    "Changing virtualization for a process may lead to undesired results including loss of data. You should do this only for debugging.",
                     "Change virtualization",
                     "Cancel",
                     move |a, _| {
@@ -2629,15 +2858,15 @@ impl App {
                 let Some(t) = self.target() else { return };
                 let eco = t.eco;
                 let body = if eco { "Changing the priority will turn off Efficiency mode. Do you want to continue?" } else { "Changing the priority of certain processes could cause system instability." };
-                let title = if t.pids.len() > 1 { "Do you want to change the priority of the selected processes?".into() } else { format!("Do you want to change the priority of '{}'?", t.image) };
-                self.show_dialog(Dialog::new(&title, &[body], "Change priority", "Cancel", move |a, _| {
+                let title = format!("Do you want to change the priority of '{}'?", t.image);
+                self.show_dialog(Dialog::new(&title, body, "Change priority", "Cancel", move |a, _| {
                     for p in &t.pids {
                         if eco {
                             let _ = actions::set_eco(*p, false);
                         }
                         match actions::set_priority(*p, windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(v)) {
                             Err(e) => a.error("Unable to change priority", e),
-                            Ok(false) if v == 0x100 => a.show_dialog(Dialog::info("Unable to change priority", &["Unable to set priority to Realtime. The priority was set to High instead."])),
+                            Ok(false) if v == 0x100 => a.show_dialog(Dialog::error("Unable to change priority", "Unable to set priority to Realtime. The priority was set to High instead.")),
                             _ => {}
                         }
                     }
@@ -2737,7 +2966,7 @@ impl App {
             Cmd::TaskScheduler => self.shell(None, "taskschd.msc", ""),
             Cmd::Disconnect => {
                 let Some(id) = self.sel_user().map(|u| u.id) else { return };
-                self.show_dialog(Dialog::new("Disconnect user", &["Are you sure you want to disconnect the selected user(s)?"], "Disconnect user", "Cancel", move |a, _| {
+                self.show_dialog(Dialog::new("Are you sure you want to disconnect the selected user(s)?", "", "Disconnect user", "Cancel", move |a, _| {
                     if let Err(e) = users::disconnect(id) {
                         a.error("Disconnect user", e);
                     }
@@ -2745,7 +2974,7 @@ impl App {
             }
             Cmd::SignOut => {
                 let Some(id) = self.sel_user().map(|u| u.id) else { return };
-                self.show_dialog(Dialog::new("Do you want to continue?", &["If you sign out a user, the user's unsaved data might be lost."], "Sign out user", "Cancel", move |a, _| {
+                self.show_dialog(Dialog::new("Do you want to continue?", "If you sign out a user, the user's unsaved data might be lost.", "Sign out user", "Cancel", move |a, _| {
                     if let Err(e) = users::logoff(id) {
                         a.error("Sign out user", e);
                     }
@@ -2753,7 +2982,7 @@ impl App {
             }
             Cmd::Connect => {
                 let Some(id) = self.sel_user().map(|u| u.id) else { return };
-                let mut d = Dialog::new("Switch user", &[], "OK", "Cancel", move |a, d| {
+                let mut d = Dialog::new("Switch user", "", "OK", "Cancel", move |a, d| {
                     if let Err(e) = users::connect(id, &d.inputs[0].1.str()) {
                         a.error("Switch user", e);
                     }
@@ -2767,12 +2996,12 @@ impl App {
                 let me = expand("%USERNAME%");
                 let mut title = TextBox::default();
                 title.insert(&format!("Message from {me} - {} {}:{:02}", short_date(&t), t.wHour, t.wMinute));
-                let mut d = Dialog::new("Send message", &[], "Send", "Cancel", move |a, d| {
+                let mut d = Dialog::new("Send Message", "", "OK", "Cancel", move |a, d| {
                     if let Err(e) = users::message(id, &d.inputs[0].1.str(), &d.inputs[1].1.str()) {
                         a.error(&format!("Your message to user with SessionId={id} could not be sent."), e);
                     }
                 });
-                d.inputs = vec![("Message title".into(), title), ("Message".into(), TextBox::default())];
+                d.inputs = vec![("Message title:".into(), title), ("Message:".into(), TextBox::default())];
                 self.show_dialog(d);
             }
             Cmd::ManageUsers => self.shell(None, "ms-settings:otherusers", ""),
@@ -2796,7 +3025,7 @@ impl App {
                 self.pref();
             }
             Cmd::Reset => {
-                self.show_dialog(Dialog::new("Do you want to reset all settings to default?", &["This action resets all settings to default. Do you want to continue?"], "Reset", "Cancel", |a, _| {
+                self.show_dialog(Dialog::new("Do you want to reset all settings to default?", "This action resets all settings to default. Do you want to continue?", "Reset", "Cancel", |a, _| {
                     let win = a.st.win;
                     a.st = Settings { win, ..Default::default() };
                     for i in 0..a.lists.len() {
@@ -2812,7 +3041,6 @@ impl App {
                     a.dirty = true;
                     a.reload_theme();
                     a.layout();
-                    a.show_dialog(Dialog::info("Reset settings", &["Reset completed"]));
                 }));
             }
             Cmd::ReplaceTm => {
@@ -2830,7 +3058,7 @@ impl App {
                         match r {
                             // The UAC prompt was declined.
                             Ok(()) | Err(1223) => {}
-                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::info("Your antivirus blocked this app", &["Nothing was changed, and Windows still opens its own Task Manager.", "If you trust this app, report it as a false positive or allow it in your antivirus, then try again."])),
+                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::error("Your antivirus blocked this app", "Nothing was changed, and Windows still opens its own Task Manager.\n\nIf you trust this app, report it as a false positive or allow it in your antivirus, then try again.")),
                             Err(e) => a.error("Replace Task Manager", e),
                         }
                     })
@@ -2838,12 +3066,12 @@ impl App {
                 match &self.replaced {
                     replace::State::Other(v) => {
                         let msg = format!("Windows currently opens {v} instead of Task Manager. It will be restored if you turn this off again.");
-                        self.show_dialog(Dialog::new("Replace the current Task Manager replacement?", &[&msg], "Replace", "Cancel", move |a, _| go(a)));
+                        self.show_dialog(Dialog::new("Replace the current Task Manager replacement?", &msg, "Replace", "Cancel", move |a, _| go(a)));
                     }
                     _ => go(self),
                 }
             }
-            Cmd::Feedback => self.shell(None, "feedback-hub:", ""),
+            Cmd::Feedback => self.shell(None, if self.page == Page::Settings { "feedback-hub:?tabid=2&origin=taskmanager" } else { "feedback-hub:?contextId=122" }, ""),
             Cmd::Exit => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
@@ -2917,17 +3145,19 @@ impl App {
     }
     fn net_details(&mut self) {
         let Some(s) = &self.snap else { return };
-        let mut b: Vec<String> = Vec::new();
-        for n in &s.perf.nets {
+        // One column per adapter under a list of properties.
+        let mut b: Vec<Vec<String>> = Vec::new();
+        for (k, n) in s.perf.nets.iter().enumerate() {
             let u = |v: f64| if n.link > 0 { format!("{:.2}%", v / n.link as f64 * 100.0) } else { "0%".into() };
             let iv = n.interval;
-            b.push(format!("{} ({})", n.alias, n.adapter));
-            for (l, v) in [
+            for (i, (l, v)) in [
+                ("Property", n.alias.clone()),
                 ("Network utilization", u(n.send.max(n.recv))),
                 ("Link speed", bits(n.link as f64)),
                 ("State", if n.up { "Connected".into() } else { "Disconnected".into() }),
                 ("Bytes sent throughput", u(n.send)),
                 ("Bytes received throughput", u(n.recv)),
+                ("Bytes throughput", u(n.send + n.recv)),
                 ("Bytes sent", commas(n.bytes.0)),
                 ("Bytes received", commas(n.bytes.1)),
                 ("Bytes", commas(n.bytes.0 + n.bytes.1)),
@@ -2946,13 +3176,18 @@ impl App {
                 ("Nonunicasts sent per interval", commas(iv[4])),
                 ("Nonunicasts received per interval", commas(iv[5])),
                 ("Nonunicasts per interval", commas(iv[4] + iv[5])),
-            ] {
-                b.push(format!("    {l}:  {v}"));
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                if k == 0 {
+                    b.push(vec![l.into()]);
+                }
+                b[i].push(v);
             }
         }
-        let mut d = Dialog::info("Network details", &[]);
-        d.lines = b;
-        d.width = 540;
+        let mut d = Dialog::info("Network Details", "", "OK");
+        d.table = b;
         self.show_dialog(d);
     }
     pub fn save(&mut self) {
@@ -2976,13 +3211,6 @@ impl App {
     }
     pub fn set_open_all(&mut self) {
         self.cmd(Cmd::ExpandAll);
-    }
-}
-fn card_cmd(id: u8) -> Cmd {
-    match id {
-        6 => Cmd::Reset,
-        7 => Cmd::Feedback,
-        _ => Cmd::ReplaceTm,
     }
 }
 type PCWSTR_ = windows::core::PCWSTR;

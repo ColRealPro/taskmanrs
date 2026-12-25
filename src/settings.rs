@@ -76,12 +76,12 @@ prefs! {
     // 0 high, 1 normal, 2 low, 3 paused
     speed: 1,
     on_top: 0,
-    min_on_use: 0,
+    min_on_use: 1,
     hide_min: 0,
     full_name: 0,
-    all_history: 0,
+    all_history: 1,
     ask_eco: 1,
-    dump_abort: 0,
+    dump_abort: 1,
     dump_hv: 0,
     dump_noness: 0,
     dump_user: 0,
@@ -100,6 +100,11 @@ prefs! {
     hist_since_hi: 0,
 }
 impl Settings {
+    /// Nothing on the settings page differs from its default.
+    pub fn is_default(&self) -> bool {
+        let f = |s: &Settings| [s.theme, s.start_page, s.speed, s.on_top, s.min_on_use, s.hide_min, s.full_name, s.all_history, s.ask_eco, s.dump_abort, s.dump_hv, s.dump_noness, s.dump_user];
+        f(self) == f(&Settings::default())
+    }
     pub fn interval(&self) -> u32 {
         [500, 1000, 4000, 0][self.speed.min(3) as usize]
     }

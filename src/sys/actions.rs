@@ -205,6 +205,33 @@ pub fn spawn(cmd: &str) -> Res {
 }
 
 /// Writes a full-memory minidump to %TEMP%\<image>.DMP and returns the path.
+/// Set while the user wants the running dump abandoned.
+static CANCEL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Event the kernel watches while it writes a live dump.
+static CANCEL_EVENT: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+fn cancel_event() -> HANDLE {
+    HANDLE(*CANCEL_EVENT.get_or_init(|| unsafe { windows::Win32::System::Threading::CreateEventW(None, true, false, None) }.map_or(0, |h| h.0 as usize)) as _)
+}
+/// Stop the dump in progress, or with false get ready for the next one.
+pub fn cancel_dump(stop: bool) {
+    use windows::Win32::System::Threading::{ResetEvent, SetEvent};
+    CANCEL.store(stop, std::sync::atomic::Ordering::Relaxed);
+    let h = cancel_event();
+    unsafe {
+        let _ = if stop { SetEvent(h) } else { ResetEvent(h) };
+    }
+}
+/// MiniDumpWriteDump asks now and then whether to go on.
+unsafe extern "system" fn dump_progress(_: *const u8, input: *const u8, output: *mut u32) -> windows::core::BOOL {
+    // MINIDUMP_CALLBACK_INPUT is packed: process id, process handle, callback type (6 = cancel)
+    if unsafe { input.add(12).cast::<u32>().read_unaligned() } == 6 {
+        unsafe {
+            output.write_unaligned(1);
+            output.add(1).write_unaligned(CANCEL.load(std::sync::atomic::Ordering::Relaxed) as u32);
+        }
+    }
+    true.into()
+}
 pub fn dump(pid: u32, image: &str) -> Result<String, u32> {
     if !may_touch(pid) {
         return Err(5);
@@ -228,13 +255,19 @@ pub fn dump(pid: u32, image: &str) -> Result<String, u32> {
         type F = unsafe extern "system" fn(HANDLE, u32, HANDLE, u32, *const u8, *const u8, *const u8) -> windows::core::BOOL;
         let g: F = std::mem::transmute(p);
         // FullMemory | HandleData | UnloadedModules | FullMemoryInfo | ThreadInfo | Tokens
-        let ok = g(h.0, pid, f.0, 0x0004_1826, std::ptr::null(), std::ptr::null(), std::ptr::null());
+        #[repr(C, packed(4))]
+        struct Callback {
+            f: unsafe extern "system" fn(*const u8, *const u8, *mut u32) -> windows::core::BOOL,
+            param: usize,
+        }
+        let cb = Callback { f: dump_progress, param: 0 };
+        let ok = g(h.0, pid, f.0, 0x0004_1826, std::ptr::null(), std::ptr::null(), &cb as *const _ as _);
         let e = GetLastError().0 & 0xffff;
         drop(f);
         let _ = FreeLibrary(m);
         if !ok.as_bool() {
             let _ = std::fs::remove_file(&path);
-            return Err(e);
+            return Err(if CANCEL.load(std::sync::atomic::Ordering::Relaxed) { 1223 } else { e });
         }
     }
     Ok(path)
@@ -251,16 +284,22 @@ pub struct KDump {
     pub user: bool,
 }
 /// Needs elevation.
-pub fn kernel_dump(o: KDump) -> Result<String, String> {
+/// Why a live kernel dump failed.
+pub enum Fail {
+    Cancelled,
+    Denied,
+    Other,
+}
+pub fn kernel_dump(o: KDump) -> Result<String, (Fail, String)> {
     if locked() {
-        return Err("Test lock".into());
+        return Err((Fail::Denied, "Test lock".into()));
     }
     use windows::Win32::Storage::FileSystem::*;
     if !enable_privilege(SE_DEBUG_NAME) {
-        return Err("The necessary debug privilege could not be acquired. Ensure that you are running Task Manager as an administrator and try again.".into());
+        return Err((Fail::Denied, "The necessary debug privilege could not be acquired. Ensure that you are running Task Manager as an administrator and try again.".into()));
     }
     let dir = expand("%LOCALAPPDATA%\\Microsoft\\Windows\\TaskManager\\LiveKernelDumps");
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(&dir).map_err(|e| (Fail::Other, e.to_string()))?;
     let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
     let path = format!("{dir}\\livedump{:04}{:02}{:02}{:02}{:02}{:02}.dmp", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond);
     let wp = wide(&path);
@@ -284,13 +323,13 @@ pub fn kernel_dump(o: KDump) -> Result<String, String> {
     }
     let sel = Selective { version: 1, size: size_of::<Selective>() as u32, flags: 1, reserved: [0; 4] };
     unsafe {
-        let f = Handle(CreateFileW(PCWSTR(wp.as_ptr()), GENERIC_WRITE.0 | GENERIC_READ.0, FILE_SHARE_NONE, None, CREATE_NEW, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, None).map_err(|e| e.message())?);
+        let f = Handle(CreateFileW(PCWSTR(wp.as_ptr()), GENERIC_WRITE.0 | GENERIC_READ.0, FILE_SHARE_NONE, None, CREATE_NEW, FILE_FLAG_NO_BUFFERING | FILE_FLAG_WRITE_THROUGH, None).map_err(|e| (Fail::Other, e.message()))?);
         let c = Ctl {
             version: 2,
             bug: 0x161,
             p: [0; 4],
             file: f.0,
-            cancel: HANDLE::default(),
+            cancel: cancel_event(),
             // SYSDBG_LIVEDUMP_CONTROL_FLAGS: 2 user pages, 3 abort on pressure, 4 selective
             flags: ((o.user && !o.stacks_only) as u32) << 2 | (o.abort_on_pressure as u32) << 3 | (o.stacks_only as u32) << 4,
             pages: if o.stacks_only { 0 } else { o.hypervisor as u32 | (o.nonessential as u32) << 1 },
@@ -302,9 +341,10 @@ pub fn kernel_dump(o: KDump) -> Result<String, String> {
         if s < 0 {
             let _ = std::fs::remove_file(&path);
             return Err(match s as u32 {
-                0xC000_0120 => "The memory dump timed out or was manually cancelled by the user.".into(),
-                0xC000_0061 | 0xC000_0022 => "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".into(),
-                v => format!("Memory dump error code: NTSTATUS 0x{v:X}"),
+                0xC000_0120 => (Fail::Cancelled, String::new()),
+                0xC000_0061 | 0xC000_0022 => (Fail::Denied, "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".into()),
+                0xC000_009A | 0xC000_012D | 0xC000_0017 => (Fail::Other, "The memory dump was aborted due to system memory pressure.".into()),
+                v => (Fail::Other, format!("Memory dump error code: NTSTATUS 0x{v:X}")),
             });
         }
     }
