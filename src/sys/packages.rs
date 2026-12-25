@@ -153,3 +153,34 @@ pub fn by_family(pfn: &str) -> Option<Arc<Package>> {
         Package::open(&from_pw(names[0]))
     }
 }
+
+/// The name the Start menu lists a program or app id under.
+pub fn start_name(path: &str) -> Option<String> {
+    use windows::Win32::UI::Shell::*;
+    if path.is_empty() {
+        return None;
+    }
+    // Ids of desktop programs are their path, with well-known folders by GUID.
+    let low = path.to_lowercase();
+    if low.ends_with("\\explorer.exe") {
+        return start_name("Microsoft.Windows.Explorer");
+    }
+    let id = [
+        ("%SystemRoot%\\System32", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"),
+        ("%SystemRoot%\\SysWOW64", "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}"),
+        ("%SystemRoot%", "{F38BF404-1D43-42F2-9305-67DE0B28FC23}"),
+        ("%ProgramFiles(x86)%", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}"),
+        ("%ProgramW6432%", "{6D809377-6AF0-444B-8957-A3773F02200E}"),
+    ]
+    .iter()
+    .find_map(|(d, g)| low.strip_prefix(&expand(d).to_lowercase()).filter(|r| r.starts_with('\\')).map(|r| format!("{g}{}", &path[path.len() - r.len()..])))
+    .unwrap_or_else(|| path.to_string());
+    let w = wide(&format!("shell:AppsFolder\\{id}"));
+    unsafe {
+        SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::PCWSTR(w.as_ptr()), None).and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY)).ok().map(|p| {
+            let s = p.to_string().unwrap_or_default();
+            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
+            s
+        })
+    }
+}

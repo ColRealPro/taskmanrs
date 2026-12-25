@@ -298,11 +298,14 @@ pub enum Face {
     /// Segoe UI Variable, what the XAML islands use.
     Var,
     VarSemi,
-    VarDisplaySemi,
+    /// Segoe UI Variable widens as it gets smaller; one face per size used.
+    VarSmall,
+    VarSemi20,
+    VarSemi28,
     Fluent,
     Mdl2,
 }
-const N_FACES: usize = 6;
+const N_FACES: usize = 8;
 
 /// A font at 96-dpi pixel size; `ct` selects GDI-style ClearType.
 #[derive(Clone, Copy, PartialEq, Debug)]
@@ -325,11 +328,11 @@ pub mod font {
     pub const UI_TITLE: Font = dui(29.0);
     pub const UI_DATA: Font = dui(21.0);
     pub const UI_SMALL: Font = dui(11.0);
-    pub const X12: Font = xaml(Face::Var, 12.0);
+    pub const X12: Font = xaml(Face::VarSmall, 12.0);
     pub const X14: Font = xaml(Face::Var, 14.0);
     pub const X14S: Font = xaml(Face::VarSemi, 14.0);
-    pub const X20S: Font = xaml(Face::VarDisplaySemi, 20.0);
-    pub const X28S: Font = xaml(Face::VarDisplaySemi, 28.0);
+    pub const X20S: Font = xaml(Face::VarSemi20, 20.0);
+    pub const X28S: Font = xaml(Face::VarSemi28, 28.0);
     pub const I16: Font = xaml(Face::Fluent, 16.0);
     pub const I15: Font = xaml(Face::Fluent, 14.5);
     pub const I12: Font = xaml(Face::Fluent, 12.0);
@@ -369,6 +372,8 @@ pub struct Text {
     fallback: Option<IDWriteFontFallback>,
     faces: Vec<FaceData>,
     fb_cache: HashMap<(u32, bool), usize>,
+    /// (letter pair, semibold) -> em
+    kerns: HashMap<(char, char, bool), f32>,
     glyphs: HashMap<u64, Glyph>,
     bits: Vec<u8>,
     luts: HashMap<(u32, bool), Box<[[u8; 256]; 3]>>,
@@ -422,17 +427,31 @@ impl Text {
                 }
                 Err(windows::core::Error::from_hresult(windows::core::HRESULT(0x80004005u32 as i32)))
             };
+            // XAML sets the optical size axis to the size in points.
+            let sized = |px: f32, w: i32| -> windows::core::Result<FaceData> {
+                let base = find(&["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"], w)?;
+                let made = base.face.cast::<IDWriteFontFace5>().and_then(|f| f.GetFontResource()).and_then(|r| {
+                    let ax = |t: &[u8; 4], v: f32| DWRITE_FONT_AXIS_VALUE { axisTag: DWRITE_FONT_AXIS_TAG(u32::from_le_bytes(*t)), value: v };
+                    r.CreateFontFace(DWRITE_FONT_SIMULATIONS_NONE, &[ax(b"wght", w as f32), ax(b"opsz", px * 0.75)])
+                });
+                Ok(match made {
+                    Ok(f) => Self::wrap(f.cast()?),
+                    Err(_) => base,
+                })
+            };
             let faces = vec![
                 find(&["Segoe UI", "Arial"], 400)?,
                 find(&["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"], 400)?,
                 find(&["Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI"], 600)?,
-                find(&["Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI"], 600)?,
+                sized(12.0, 400)?,
+                sized(20.0, 600)?,
+                sized(28.0, 600)?,
                 find(&["Segoe Fluent Icons", "Segoe MDL2 Assets", "Segoe UI"], 400)?,
                 find(&["Segoe MDL2 Assets", "Segoe Fluent Icons", "Segoe UI"], 400)?,
             ];
             debug_assert_eq!(faces.len(), N_FACES);
             let fallback = f.GetSystemFontFallback().ok();
-            Ok(Text { f, fallback, faces, fb_cache: HashMap::new(), glyphs: HashMap::new(), bits: Vec::new(), luts: HashMap::new(), scale })
+            Ok(Text { f, fallback, faces, fb_cache: HashMap::new(), kerns: HashMap::new(), glyphs: HashMap::new(), bits: Vec::new(), luts: HashMap::new(), scale })
         }
     }
     fn wrap(face: IDWriteFontFace) -> FaceData {
@@ -522,7 +541,27 @@ impl Text {
         })
     }
     pub fn width(&mut self, s: &str, font: Font) -> f32 {
-        s.chars().map(|c| self.resolve(c, font).2).sum()
+        let mut prev = ' ';
+        s.chars().map(|c| self.resolve(c, font).2 + self.kern(std::mem::replace(&mut prev, c), c, font)).sum()
+    }
+    /// XAML text is kerned ("Ta" sits closer than its advances), DirectUI text is not.
+    fn kern(&mut self, a: char, b: char, font: Font) -> f32 {
+        if font.ct || font.face == Face::Fluent || !a.is_ascii_alphabetic() || !b.is_ascii_alphabetic() {
+            return 0.0;
+        }
+        let semi = font.face != Face::Var && font.face != Face::VarSmall;
+        let f = &self.f;
+        font.px * self.scale * *self.kerns.entry((a, b, semi)).or_insert_with(|| unsafe {
+            let w = |s: &[u16]| -> windows::core::Result<f32> {
+                let wt = if semi { DWRITE_FONT_WEIGHT_SEMI_BOLD } else { DWRITE_FONT_WEIGHT_NORMAL };
+                let tf = f.CreateTextFormat(windows::core::w!("Segoe UI Variable Text"), None, wt, DWRITE_FONT_STYLE_NORMAL, DWRITE_FONT_STRETCH_NORMAL, 100.0, windows::core::w!("en-US"))?;
+                let mut m = DWRITE_TEXT_METRICS::default();
+                f.CreateTextLayout(s, &tf, 10000.0, 1000.0)?.GetMetrics(&mut m)?;
+                Ok(m.width)
+            };
+            let (a, b) = (a as u16, b as u16);
+            (|| Ok::<f32, windows::core::Error>((w(&[a, b])? - w(&[a])? - w(&[b])?) / 100.0))().unwrap_or(0.0)
+        })
     }
     /// (ascent, line height) in device px.
     pub fn metrics(&self, font: Font) -> (f32, f32) {
@@ -624,8 +663,9 @@ impl Text {
             }
         }
         let em = if font.ct { (font.px * self.scale).round() } else { font.px * self.scale };
-        let mut pen = x;
+        let (mut pen, mut prev) = (x, ' ');
         for ch in s.chars() {
+            pen += self.kern(std::mem::replace(&mut prev, ch), ch, font);
             let (fi, g, adv) = self.resolve(ch, font);
             if pen + adv + em >= cv.clip.x as f32 && pen - em <= cv.clip.r() as f32 && g != 0 {
                 let (ix, sub) = if font.ct {

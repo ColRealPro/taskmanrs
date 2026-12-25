@@ -31,7 +31,7 @@ pub struct HistItem {
     pub v: [u64; 5],
 }
 fn mb(v: u64) -> Cell {
-    format!("{} MB", commas1(v as f64 / 1048576.0)).into()
+    if v == 0 { "0 MB".into() } else { format!("{} MB", commas1((v as f64 / 1048576.0).max(0.1))).into() }
 }
 impl HistItem {
     pub fn value(&self, col: u16) -> u64 {
@@ -47,7 +47,15 @@ impl HistItem {
             _ => 0,
         }
     }
-    pub fn cell(&self, col: u16) -> Cell {
+    /// `all` is the column's total over every app; the cell is shaded by its share.
+    pub fn cell(&self, col: u16, all: u64) -> Cell {
+        let mut c = self.text(col);
+        if (2..=5).contains(&col) {
+            c.heat = crate::model::heat(0, self.value(col) as f64 / all.max(1) as f64 * 100.0);
+        }
+        c
+    }
+    fn text(&self, col: u16) -> Cell {
         match col {
             1 => Cell { text: self.name.clone().into(), icon: Some(self.icon), ..Default::default() },
             2 => {

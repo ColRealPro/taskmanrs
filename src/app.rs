@@ -97,6 +97,8 @@ pub struct Target {
     /// The row *is* the window, so End task closes just that window.
     pub win_only: bool,
     pub eco: bool,
+    /// Efficiency mode is off limits for this process.
+    pub no_eco: bool,
     pub kind: u8,
 }
 
@@ -131,6 +133,10 @@ pub struct App {
     start_loaded: bool,
     bios: Option<f32>,
     hist: Vec<HistItem>,
+    /// App history column totals
+    hist_all: [u64; 9],
+    /// Processes is ungrouped because another column than the name was clicked
+    flat: bool,
     hist_state: u8,
     hist_gen: u32,
     caret: bool,
@@ -171,9 +177,10 @@ impl App {
             List::new("services", SERVICE_COLS, false, 1, false, &st),
         ];
         let icon_px = (16.0 * s).round() as i32;
+        let flat = lists[0].sort != c::NAME;
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
-            overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_state: 0, hist_gen: 0, caret: false,
+            overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
             replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
             dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
         }
@@ -300,11 +307,11 @@ impl App {
     }
     pub fn rebuild(&mut self) {
         let filter = self.search.str();
-        let App { snap: Some(s), model, lists, st, page, open_users, .. } = self else { return };
+        let App { snap: Some(s), model, lists, st, page, open_users, flat, .. } = self else { return };
         match *page {
             Page::Processes => {
                 model.build(s);
-                model.rows(s, &mut lists[Tab::Proc as usize], st, &filter);
+                model.rows(s, &mut lists[Tab::Proc as usize], st.group != 0 && !*flat, &filter);
             }
             Page::Details => detail_rows(s, &mut lists[Tab::Det as usize], st, &filter),
             Page::Services => service_rows(s, &mut lists[Tab::Svc as usize], &filter),
@@ -428,10 +435,7 @@ impl App {
                     }
                 }
                 "sort" => {
-                    if let Some(l) = self.list_mut() {
-                        l.sort = n as u16;
-                        l.desc = true;
-                    }
+                    self.sort_by(n as u16);
                 }
                 "allcols" => {
                     if let Some(l) = self.list_mut() {
@@ -493,42 +497,36 @@ impl App {
     // ---- startup / history tables ------------------------------------------------
     fn start_rows(&mut self) {
         let f = self.search.str().trim().to_lowercase();
-        let mut v: Vec<usize> = (0..self.start.len()).filter(|&i| f.is_empty() || self.start[i].name.to_lowercase().contains(&f) || self.start[i].publisher.to_lowercase().contains(&f)).collect();
-        let (by, desc) = (self.lists[Tab::Start as usize].sort, self.lists[Tab::Start as usize].desc);
-        v.sort_by_cached_key(|&i| {
-            let t = &self.start[i];
-            let (n, s) = match by {
-                2 => (0, t.publisher.to_lowercase()),
-                3 => (0, (if t.enabled { "Enabled" } else { "Disabled" }).to_string()),
-                4 => (["None", "Not measured", "Low", "Medium", "High"].iter().position(|x| *x == t.impact()).unwrap_or(0) as i64, String::new()),
-                5 => (0, t.kind.to_string()),
-                6 => (t.cost.map_or(-1, |c| c.1 as i64), String::new()),
-                7 => (t.cost.map_or(-1, |c| c.0 as i64), String::new()),
-                9 => (t.disabled_time, String::new()),
-                10 => (0, t.command.to_lowercase()),
-                _ => (0, String::new()),
-            };
-            (n, s, t.name.to_lowercase())
+        let (l, start) = (&mut self.lists[Tab::Start as usize], &self.start);
+        let k = |i: usize| hash(&format!("{:?}", start[i].src));
+        let mut v: Vec<usize> = (0..start.len()).collect();
+        l.arrange(&mut v, k, |i| {
+            let t = &start[i];
+            V::N(match l.sort {
+                4 => ["None", "Not measured", "Low", "Medium", "High"].iter().position(|x| *x == t.impact()).unwrap_or(0) as f64,
+                6 => t.cost.map_or(-1.0, |c| c.1 as f64),
+                7 => t.cost.map_or(-1.0, |c| c.0 as f64),
+                9 => t.disabled_time as f64,
+                by => return V::S(sort_key(&Self::start_cell(t, by, self.snap.as_deref()).text)),
+            })
         });
-        if desc {
-            v.reverse();
-        }
-        let rows = v.into_iter().map(|i| Row { key: hash(&format!("{:?}", self.start[i].src)), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect();
-        self.lists[Tab::Start as usize].rows = rows;
-        self.lists[Tab::Start as usize].relayout();
+        let seen = v.iter().map(|&i| k(i)).collect();
+        v.retain(|&i| f.is_empty() || start[i].name.to_lowercase().contains(&f) || start[i].publisher.to_lowercase().contains(&f));
+        let rows = v.into_iter().map(|i| Row { key: k(i), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect();
+        l.set_rows(rows, seen);
     }
     fn hist_rows(&mut self) {
         let f = self.search.str().trim().to_lowercase();
         let all = self.st.all_history != 0;
-        let mut v: Vec<usize> = (0..self.hist.len()).filter(|&i| (all || self.hist[i].packaged) && (f.is_empty() || self.hist[i].name.to_lowercase().contains(&f))).collect();
-        let l = &mut self.lists[Tab::Hist as usize];
-        let h = &self.hist;
-        v.sort_by_cached_key(|&i| (h[i].value(l.sort), h[i].name.to_lowercase()));
-        if l.desc {
-            v.reverse();
+        let (l, h) = (&mut self.lists[Tab::Hist as usize], &self.hist);
+        let mut v: Vec<usize> = (0..h.len()).filter(|&i| all || h[i].packaged).collect();
+        for c in 2..=5u16 {
+            self.hist_all[c as usize] = v.iter().map(|&i| h[i].value(c)).sum();
         }
-        l.rows = v.into_iter().map(|i| Row { key: hash(&h[i].id), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect();
-        l.relayout();
+        l.arrange(&mut v, |i| hash(&h[i].id), |i| if l.sort == 1 { V::S(sort_key(&h[i].name)) } else { V::N(h[i].value(l.sort) as f64) });
+        let seen = v.iter().map(|&i| hash(&h[i].id)).collect();
+        v.retain(|&i| f.is_empty() || h[i].name.to_lowercase().contains(&f));
+        l.set_rows(v.into_iter().map(|i| Row { key: hash(&h[i].id), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect(), seen);
     }
     fn start_cell(i: &startup::Item, id: u16, snap: Option<&Snap>) -> Cell {
         match id {
@@ -551,7 +549,7 @@ impl App {
         let l = self.list()?;
         let key = *l.sel.last()?;
         let r = *l.rows.iter().find(|r| r.key == key)?;
-        let of = |p: &Proc| Target { pids: vec![p.pid], pid: p.pid, name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, kind: 1 };
+        let of = |p: &Proc| Target { pids: vec![p.pid], pid: p.pid, name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, no_eco: eco_denied(p), kind: 1 };
         match self.page {
             Page::Processes | Page::Users => {
                 let gi = if self.page == Page::Users {
@@ -593,11 +591,11 @@ impl App {
             }
             Page::Startup => {
                 let i = self.start.get(r.idx as usize)?;
-                Some(Target { pids: vec![], pid: 0, name: i.name.clone(), image: i.path.rsplit('\\').next().unwrap_or("").into(), path: i.path.clone(), hwnd: None, win_only: false, eco: false, kind: 0 })
+                Some(Target { pids: vec![], pid: 0, name: i.name.clone(), image: i.path.rsplit('\\').next().unwrap_or("").into(), path: i.path.clone(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
             }
             Page::Services => {
                 let v = s.services.get(r.idx as usize)?;
-                Some(Target { pids: vec![], pid: v.pid, name: v.name.clone(), image: v.display.clone(), path: String::new(), hwnd: None, win_only: false, eco: false, kind: 0 })
+                Some(Target { pids: vec![], pid: v.pid, name: v.name.clone(), image: v.display.clone(), path: String::new(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
             }
             _ => None,
         }
@@ -633,9 +631,9 @@ impl App {
             Page::Processes => {
                 let any = self.snap.is_some();
                 v.push(end(&t));
-                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && t.kind != 2)));
+                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && !t.no_eco && t.kind != 2)));
                 m.extend([
-                    MI::sub("&View", vec![MI::check("&Group by type", Cmd::Group, self.st.group != 0), MI::item("&Expand all", Cmd::ExpandAll, any), MI::item("&Collapse all", Cmd::CollapseAll, any)]),
+                    MI::sub("&View", vec![MI::check("&Group by type", Cmd::Group, self.grouped()), MI::item("&Expand all", Cmd::ExpandAll, any), MI::item("&Collapse all", Cmd::CollapseAll, any)]),
                 ]);
             }
             Page::Performance => m.extend([
@@ -717,10 +715,10 @@ impl App {
             let c = self.content();
             let (btns, menu) = self.buttons();
             let title_w = self.tx.width(self.page.title(), font::X14S) as i32 + self.d(40);
-            let widths: Vec<i32> = btns.iter().map(|b| self.d(49) + self.tx.width(b.label, font::X12).ceil() as i32).collect();
-            let sep = self.d(4);
+            let widths: Vec<i32> = btns.iter().map(|b| (48.5 * s + self.tx.width(b.label, font::X12)).round() as i32).collect();
+            let sep = self.d(5);
             let mut n = btns.len();
-            let more_w = self.d(45);
+            let more_w = self.d(44);
             let avail = c.w - title_w - self.d(5);
             let mut more = !menu.is_empty();
             let need = |n: usize, more: bool| widths[..n].iter().sum::<i32>() + if n > 1 { sep } else { 0 } + if more { more_w } else { 0 };
@@ -746,7 +744,8 @@ impl App {
             }
         }
         if let Some(t) = Self::tab(self.page) {
-            self.lists[t as usize].place(Rect::new(body.x, body.y + band, body.w, body.h - band), s);
+            // The table starts one pixel inside the pane.
+            self.lists[t as usize].place(Rect::new(body.x + 1, body.y + band, body.w - 1, body.h - band), s);
             if self.lists[t as usize].rows.is_empty() && !self.search.text.is_empty() {
                 let bw = self.d(96);
                 w.push(Widget { r: Rect::new(body.x + (body.w - bw) / 2, body.y + band + self.d(190), bw, self.d(32)), id: Id::ResetFilter, on: true, tip: "" });
@@ -900,6 +899,8 @@ impl App {
             self.draw_title(cx);
             self.draw_nav(cx);
             self.draw_header(cx);
+            let (c, l) = (self.content(), cx.d(1).max(1));
+            cx.cv.fill(Rect::new(c.x - l, c.y + cx.d(50), l, c.h), Color::rgb(0).alpha(0.1));
         }
         let b = self.body();
         if cx.cv.visible(b) {
@@ -982,8 +983,11 @@ impl App {
                 // The animated hamburger rests on slightly tighter bars than its font glyph.
                 Id::Burger => {
                     let t = cx.d(1).max(1);
-                    for (y, a) in [(13, 0.88), (17, 0.35), (18, 0.65), (22, 0.88)] {
-                        cx.cv.fill(Rect::new(g.x + cx.d(12), g.y + cx.d(y), cx.d(16), t), th.text.alpha(a));
+                    for (y, a) in [(13, 0.88), (17, 0.25), (18, 0.63), (22, 0.88)] {
+                        cx.cv.fill(Rect::new(g.x + cx.d(12) + t, g.y + cx.d(y), cx.d(16) - 2 * t, t), th.text.alpha(a));
+                        for x in [g.x + cx.d(12), g.x + cx.d(28) - t] {
+                            cx.cv.fill(Rect::new(x, g.y + cx.d(y), t, t), th.text.alpha(a * 0.35));
+                        }
                     }
                 }
                 Id::Nav(Page::Settings) => cx.tx.draw(cx.cv, g, glyph, font::I15, th.text.alpha(0.95), Al::C),
@@ -1001,7 +1005,12 @@ impl App {
         if !cx.cv.visible(hr) {
             return;
         }
-        cx.cv.round4(hr, [8.0 * cx.s, 0.0, 0.0, 0.0], th.bg);
+        // The pane is outlined by a faint shadow line on its top and left.
+        let l = cx.d(1).max(1);
+        let edge = Color::rgb(0).alpha(0.1);
+        let rad = 8.0 * cx.s;
+        cx.cv.round4(Rect::new(c.x - l, c.y - l, c.w + l, cx.d(50) + l), [rad + l as f32, 0.0, 0.0, 0.0], edge);
+        cx.cv.round4(hr, [rad, 0.0, 0.0, 0.0], th.bg);
         let settings = self.page == Page::Settings;
         cx.tx.draw(cx.cv, Rect::new(c.x + cx.d(if settings { 24 } else { 16 }), c.y, c.w, cx.d(50)), self.page.title(), font::X14S, th.text, Al::L);
         let l = cx.d(1).max(1);
@@ -1020,14 +1029,14 @@ impl App {
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(12), r.y, cx.d(16), r.h), b.glyph, font::I16, col, Al::C);
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(36), r.y, r.w, r.h), b.label, font::X12, col, Al::L);
                     if cmd == Cmd::RunTask && btns.len() > 1 {
-                        cx.cv.fill(Rect::new(r.r() + cx.d(2), c.y + cx.d(9), l, cx.d(31)), th.line);
+                        cx.cv.round(Rect::new(r.r() + cx.d(2), c.y + cx.d(8), l, cx.d(32)), 0.5 * cx.s, th.line);
                     }
                 }
                 Id::More => {
                     if hot {
                         cx.cv.round(r, 4.0 * cx.s, th.nav_hover);
                     }
-                    cx.tx.draw(cx.cv, r, "\u{E712}", font::I16, th.text, Al::C);
+                    cx.tx.draw(cx.cv, r, "\u{E712}", font::I20, th.text, Al::C);
                 }
                 _ => {}
             }
@@ -1071,16 +1080,16 @@ impl App {
             }
         }
         let Some(t) = Self::tab(self.page) else { return };
-        let App { lists, snap, model, st, start, hist, svc_icon, user_icon, .. } = self;
+        let App { lists, snap, model, st, start, hist, hist_all, svc_icon, user_icon, .. } = self;
         let l = &mut lists[t as usize];
         let sn = snap.as_deref();
         let perf = sn.map(|s| &s.perf);
         let rates = sn.is_some_and(|s| s.rates);
-        let mut tot = |id: u16| perf.map_or((String::new(), 0), |p| totals(id, p, rates));
+        let mut tot = |id: u16| perf.map_or((String::new(), false), |p| totals(id, p, rates));
         let mut cell = |r: &Row, id: u16| -> Cell {
             match (t, sn) {
                 (Tab::Start, _) => start.get(r.idx as usize).map_or(Cell::default(), |i| Self::start_cell(i, id, sn)),
-                (Tab::Hist, _) => hist.get(r.idx as usize).map_or(Cell::default(), |i| i.cell(id)),
+                (Tab::Hist, _) => hist.get(r.idx as usize).map_or(Cell::default(), |i| i.cell(id, hist_all.get(id as usize).copied().unwrap_or(0))),
                 (Tab::Proc, Some(s)) => model.cell(r, id, s, st, cx_th(&th)),
                 (Tab::Users, Some(s)) => user_cell(s, model, r, id, st, cx_th(&th), Some(*user_icon)),
                 (Tab::Det, Some(s)) => s.procs.get(r.idx as usize).map_or(Cell::default(), |p| detail_cell(p, id, s, st)),
@@ -1537,14 +1546,7 @@ impl App {
             Drag::Header(c, _) => {
                 let Some(l) = self.list_mut() else { return };
                 if l.drag_col.take().is_none() {
-                    if l.sort == c {
-                        l.desc = !l.desc;
-                    } else {
-                        l.sort = c;
-                        l.desc = l.def(c).right && c != 3;
-                    }
-                    l.scroll = 0;
-                    self.rebuild();
+                    self.sort_by(c);
                 }
                 self.save_cols();
                 self.inv_rect(self.body());
@@ -1556,6 +1558,21 @@ impl App {
         if id != Id::None && self.widget_at(x, y).is_some_and(|w| w.id == id && w.on) {
             self.click(id);
         }
+    }
+    /// A click on a column header. On Processes any column but the name breaks up
+    /// the groups, and the name brings them back.
+    fn sort_by(&mut self, c: u16) {
+        if self.page == Page::Processes {
+            self.flat = c != c::NAME;
+        }
+        let Some(l) = self.list_mut() else { return };
+        l.click(c);
+        l.scroll = 0;
+        self.rebuild();
+    }
+    /// Whether Processes shows its three groups right now.
+    fn grouped(&self) -> bool {
+        self.st.group != 0 && !self.flat
     }
     pub fn cancel_drag(&mut self) {
         self.drag = Drag::None;
@@ -1982,7 +1999,7 @@ impl App {
                 v.push(MI::item("Provide &feedback", Cmd::Feedback, true));
                 v.push(MI::Sep);
                 v.extend([
-                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.win_only && t.kind != 2),
+                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.win_only && !t.no_eco && t.kind != 2),
                     MI::item("&Debug", Cmd::Debug, actions::has_debugger()),
                     MI::item("&Create memory dump file", Cmd::Dump, true),
                 ]);
@@ -2009,7 +2026,7 @@ impl App {
                     MI::item("End process &tree", Cmd::EndTree, true),
                     MI::item("Provide feedback", Cmd::Feedback, true),
                     MI::Sep,
-                    MI::check("Efficiency &mode", Cmd::Eco, t.eco),
+                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.no_eco),
                     MI::sub("Set &priority", pr),
                     MI::item("Set a&ffinity", Cmd::Affinity, one),
                     MI::Sep,
@@ -2228,7 +2245,7 @@ impl App {
         }
     }
     fn eco(&mut self) {
-        let Some(t) = self.target().filter(|t| !t.win_only) else { return };
+        let Some(t) = self.target().filter(|t| !t.win_only && !t.no_eco) else { return };
         if t.eco || self.st.ask_eco == 0 {
             return self.set_eco(t);
         }
@@ -2482,7 +2499,13 @@ impl App {
                 self.inv_rect(self.body());
             }
             Cmd::Group => {
-                self.st.group ^= 1;
+                let on = !self.grouped();
+                self.st.group = on as u32;
+                // Groups lost to a sort come back by sorting on the name.
+                if std::mem::take(&mut self.flat) && on {
+                    self.sort_by(c::NAME);
+                    self.save_cols();
+                }
                 self.dirty = true;
                 self.rebuild();
                 self.inv_rect(self.body());
@@ -2731,6 +2754,7 @@ impl App {
                         let (n, v) = (l.name, l.serialize());
                         a.st.set_cols(n, v);
                     }
+                    a.flat = false;
                     a.eng.set_interval(a.st.interval());
                     crate::win::set_topmost(a.hwnd, false);
                     a.dirty = true;
@@ -2824,7 +2848,7 @@ impl App {
             Page::Details => detail_cell(&s.procs[r.idx as usize], id, s, &self.st),
             Page::Services => service_cell(s, r, id, Some(0)),
             Page::Startup => Self::start_cell(&self.start[r.idx as usize], id, Some(s)),
-            Page::AppHistory => self.hist[r.idx as usize].cell(id),
+            Page::AppHistory => self.hist[r.idx as usize].cell(id, 0),
             _ => Cell::default(),
         }
     }

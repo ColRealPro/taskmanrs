@@ -25,6 +25,8 @@ pub struct Static {
     pub image: String,
     pub path: String,
     pub file: OnceLock<Arc<FileInfo>>,
+    /// What the Start menu calls this program, if it is listed there.
+    pub app: OnceLock<String>,
     pub icon: OnceLock<u32>,
     pub det: OnceLock<Detail>,
     pub cmd: OnceLock<String>,
@@ -37,6 +39,13 @@ impl Static {
         match self.file.get() {
             Some(f) if !f.desc.is_empty() => &f.desc,
             _ => &self.image,
+        }
+    }
+    /// Name of the program's rows: its Start menu name wins over the description.
+    pub fn app_title(&self) -> &str {
+        match self.app.get() {
+            Some(a) if !a.is_empty() => a,
+            _ => self.title(),
         }
     }
     pub fn publisher(&self) -> &str {
@@ -272,7 +281,7 @@ pub struct Sampler {
 }
 
 fn mk_static(pid: u32, create: i64, image: String, path: String) -> Arc<Static> {
-    Arc::new(Static { pid, create, image, path, file: OnceLock::new(), icon: OnceLock::new(), det: OnceLock::new(), cmd: OnceLock::new(), pkg: OnceLock::new(), ctx: OnceLock::new() })
+    Arc::new(Static { pid, create, image, path, file: OnceLock::new(), app: OnceLock::new(), icon: OnceLock::new(), det: OnceLock::new(), cmd: OnceLock::new(), pkg: OnceLock::new(), ctx: OnceLock::new() })
 }
 
 /// `\Device\HarddiskVolumeN` -> drive letter map.
@@ -522,7 +531,7 @@ pub fn file_info(path: &str) -> FileInfo {
                 langs.push((*p.add(i * 2), *p.add(i * 2 + 1)));
             }
         }
-        langs.extend([(0x409, 1200), (0x409, 1252), (0, 1200)]);
+        langs.extend([(0x409, 1200), (0x409, 1252), (0x409, 0)]);
         let get = |k: &str| {
             langs.iter().find_map(|(a, c)| {
                 let (p, l) = q(&format!("\\StringFileInfo\\{a:04x}{c:04x}\\{k}"))?;

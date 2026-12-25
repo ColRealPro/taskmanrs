@@ -284,6 +284,8 @@ pub struct Perf {
     pub gpus: Vec<Gpu>,
     /// Total samples taken; drives grid scrolling.
     pub ticks: u32,
+    /// memory, disk and network of all processes together
+    pub all: (f64, f64, f64),
     pub intr: f32,
     pub disk_active: f32,
     pub net_util: f32,

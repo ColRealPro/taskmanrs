@@ -49,7 +49,7 @@ macro_rules! prefs {
                     }
                 }
                 for v in k.values() {
-                    if let Some(n) = v.strip_prefix("cols:") { s.cols.push((n.into(), k.str(&v).unwrap_or_default())); }
+                    if let Some(n) = v.strip_prefix("cols2:") { s.cols.push((n.into(), k.str(&v).unwrap_or_default())); }
                 }
                 s
             }
@@ -63,7 +63,7 @@ macro_rules! prefs {
                 let _ = k.set("window", REG_BINARY, &w);
                 for (n, v) in &self.cols {
                     let b: Vec<u8> = wide(v).iter().flat_map(|c| c.to_le_bytes()).collect();
-                    let _ = k.set(&format!("cols:{n}"), REG_SZ, &b);
+                    let _ = k.set(&format!("cols2:{n}"), REG_SZ, &b);
                 }
             }
         }

@@ -147,6 +147,22 @@ pub fn indirect(s: &str) -> String {
     }
 }
 
+/// Bytes that compare the way the user's locale orders text, numbers by value.
+pub fn sort_key(s: &str) -> Vec<u8> {
+    use windows::Win32::Globalization::*;
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let w: Vec<u16> = s.encode_utf16().take(1024).collect();
+    let f = LCMAP_SORTKEY | SORT_DIGITSASNUMBERS.0;
+    unsafe {
+        let n = LCMapStringEx(None, f, &w, None, None, None, Default::default());
+        // The destination is typed as text but filled with (and sized in) bytes.
+        let mut b = vec![0u16; n.max(0) as usize];
+        let n = LCMapStringEx(None, f, &w, Some(&mut b), None, None, Default::default()).max(0) as usize;
+        std::slice::from_raw_parts(b.as_ptr() as *const u8, n.min(b.len() * 2)).to_vec()
+    }
+}
 /// 1234567 -> "1,234,567"
 pub fn commas(v: u64) -> String {
     let s = v.to_string();

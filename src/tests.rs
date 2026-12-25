@@ -224,3 +224,58 @@ fn replace_and_restore() {
 fn defender_scan_accepts_a_system_file() {
     assert_eq!(replace::scan("C:\\Windows\\System32\\whoami.exe"), Ok(()));
 }
+
+// ---- table rules -------------------------------------------------------------
+use crate::list::*;
+use crate::model::{c, heat, level, pct1, PROC_COLS};
+use crate::settings::Settings;
+
+fn list() -> List {
+    List::new("test", PROC_COLS, true, c::NAME, false, &Settings::default())
+}
+fn show(l: &mut List, v: &[f64]) -> Vec<usize> {
+    let mut o: Vec<usize> = (0..v.len()).collect();
+    l.arrange(&mut o, |i| i as u64, |i| V::N(v[i]));
+    l.set_rows(Vec::new(), o.iter().map(|&i| i as u64).collect());
+    o
+}
+#[test]
+fn ties_keep_their_place_in_both_directions() {
+    let mut l = list();
+    l.click(c::CPU);
+    assert!(l.desc, "resource columns start with the largest");
+    assert_eq!(show(&mut l, &[0.0, 5.0, 0.0, 9.0]), [3, 1, 0, 2]);
+    // 3 and 1 drop to zero: they stay above the zeros they were above.
+    assert_eq!(show(&mut l, &[0.0, 0.0, 0.0, 0.0]), [3, 1, 0, 2]);
+    l.click(c::CPU);
+    assert!(!l.desc);
+    assert_eq!(show(&mut l, &[0.0, 0.0, 0.0, 0.0]), [3, 1, 0, 2]);
+    // A row never seen before goes after its equals.
+    assert_eq!(show(&mut l, &[0.0, 0.0, 0.0, 1.0, 0.0]), [1, 0, 2, 4, 3]);
+}
+#[test]
+fn columns_start_in_their_own_direction() {
+    let mut l = list();
+    l.click(c::CPU);
+    l.click(c::CPU);
+    l.click(c::PUBLISHER);
+    assert!(!l.desc);
+    l.click(c::CPU);
+    assert!(l.desc, "the earlier flip is not remembered");
+}
+#[test]
+fn text_sorts_like_the_shell() {
+    let mut v = ["Zoom", "app 10", "", "App 9", "Éclair", "echo"];
+    v.sort_by_key(|s| util::sort_key(s));
+    assert_eq!(v, ["", "App 9", "app 10", "echo", "Éclair", "Zoom"]);
+}
+#[test]
+fn small_amounts_never_read_as_zero() {
+    assert_eq!([pct1(0.0), pct1(0.0001), pct1(0.16), pct1(12.34)], ["0%", "0.1%", "0.2%", "12.3%"]);
+}
+#[test]
+fn shades() {
+    assert_eq!([0.0, 1.0, 1.1, 40.0, 41.0, 61.0, 81.0].map(|v| heat(c::CPU, v)), [1, 1, 2, 2, 3, 4, 5]);
+    assert_eq!([1.9, 2.1].map(|v| heat(c::MEM, v)), [1, 2]);
+    assert_eq!([0.0, 10.0, 30.0, 60.0, 90.0].map(level), [0, 1, 2, 3, 4]);
+}

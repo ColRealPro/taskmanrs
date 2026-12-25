@@ -30,9 +30,29 @@ pub struct ColDef {
     pub right: bool,
     pub on: bool,
     pub tip: &'static str,
+    /// Narrowest width a drag can reach.
+    pub min: i32,
+    /// First click sorts descending.
+    pub desc: bool,
+    /// Expanded children follow this column's order too.
+    pub kids: bool,
 }
 pub const fn col(id: u16, title: &'static str, w: i32, right: bool, on: bool, tip: &'static str) -> ColDef {
-    ColDef { id, title, w, right, on, tip }
+    ColDef { id, title, w, right, on, tip, min: 8, desc: false, kids: false }
+}
+impl ColDef {
+    pub const fn desc(mut self) -> ColDef {
+        self.desc = true;
+        self
+    }
+    pub const fn min(mut self, w: i32) -> ColDef {
+        self.min = w;
+        self
+    }
+    pub const fn kids(mut self) -> ColDef {
+        self.kids = true;
+        self
+    }
 }
 #[derive(Clone, Copy, PartialEq)]
 pub struct Col {
@@ -53,6 +73,21 @@ pub struct Row {
     pub expand: Option<bool>,
     pub idx: u32,
     pub sub: u32,
+}
+/// What a column sorts by. Empty text comes first.
+#[derive(PartialEq, Debug)]
+pub enum V {
+    N(f64),
+    S(Vec<u8>),
+}
+impl V {
+    pub fn cmp(&self, o: &V) -> std::cmp::Ordering {
+        match (self, o) {
+            (V::N(a), V::N(b)) => a.total_cmp(b),
+            (V::S(a), V::S(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
 }
 #[derive(Default, Clone)]
 pub struct Cell {
@@ -89,6 +124,8 @@ pub struct List {
     /// Processes-style rows with heat cells and totals in the header.
     pub big: bool,
     pub rows: Vec<Row>,
+    /// Where every row last stood, filtered-out ones included.
+    order: std::collections::HashMap<u64, u32>,
     ys: Vec<i32>,
     pub scroll: i32,
     pub hscroll: i32,
@@ -115,6 +152,7 @@ impl List {
             desc,
             big,
             rows: Vec::new(),
+            order: Default::default(),
             ys: vec![0],
             scroll: 0,
             hscroll: 0,
@@ -133,6 +171,24 @@ impl List {
         }
         l
     }
+    /// Header click: the same column flips, another starts in its own direction.
+    pub fn click(&mut self, id: u16) {
+        self.desc = if self.sort == id { !self.desc } else { self.def(id).desc };
+        self.sort = id;
+    }
+    /// Sorts by the current column. Equal rows keep the order they were last shown
+    /// in, whichever way the column points; rows never shown before go last.
+    pub fn arrange(&self, o: &mut [usize], key: impl Fn(usize) -> u64, val: impl Fn(usize) -> V) {
+        let mut k: Vec<(V, u32, usize)> = o.iter().map(|&i| (val(i), self.order.get(&key(i)).copied().unwrap_or(u32::MAX), i)).collect();
+        k.sort_by(|a, b| if self.desc { b.0.cmp(&a.0) } else { a.0.cmp(&b.0) }.then(a.1.cmp(&b.1)));
+        o.iter_mut().zip(k).for_each(|(d, s)| *d = s.2);
+    }
+    /// `seen` is the order of all rows, shown or filtered out.
+    pub fn set_rows(&mut self, rows: Vec<Row>, seen: Vec<u64>) {
+        self.order = seen.into_iter().zip(0..).collect();
+        self.rows = rows;
+        self.relayout();
+    }
     pub fn serialize(&self) -> String {
         let mut s = format!("{},{}", self.sort, self.desc as u8);
         for c in &self.cols {
@@ -147,7 +203,7 @@ impl List {
         for p in it {
             if let [id, w, on] = p[..] {
                 if self.defs.iter().any(|d| d.id as i32 == id) && !out.iter().any(|c| c.id as i32 == id) {
-                    out.push(Col { id: id as u16, w: w.clamp(20, 2000), on: on != 0 });
+                    out.push(Col { id: id as u16, w: w.clamp(self.def(id as u16).min, 2000), on: on != 0 });
                 }
             }
         }
@@ -193,6 +249,13 @@ impl List {
         let re = self.s != s;
         self.rect = r;
         self.s = s;
+        // An automatic column takes the rest of the first real layout.
+        if r.w > 0 && self.cols.iter().any(|c| c.on && c.w == 0) {
+            let left = r.w - self.d(BAR) - self.total_w();
+            for c in self.cols.iter_mut().filter(|c| c.w == 0) {
+                c.w = ((left as f32 / s) as i32).max(200);
+            }
+        }
         if re {
             self.relayout();
         }
@@ -278,7 +341,7 @@ impl List {
         }
         if self.rows[i].expand.is_some() {
             if let Some(c) = cols.iter().find(|c| c.0 == self.defs[0].id) {
-                if x >= c.1 + self.d(12) && x < c.1 + self.d(33) {
+                if x >= c.1 + self.d(11) && x < c.1 + self.d(32) {
                     return Hit::Expander(i);
                 }
             }
@@ -345,9 +408,9 @@ impl List {
         self.clamp();
     }
     pub fn resize(&mut self, id: u16, dx: i32) {
-        let s = self.s;
+        let (s, min) = (self.s, self.def(id).min);
         if let Some(c) = self.cols.iter_mut().find(|c| c.id == id) {
-            c.w = (c.w + (dx as f32 / s).round() as i32).clamp(24, 1600);
+            c.w = (c.w + (dx as f32 / s).round() as i32).clamp(min, 1600);
         }
         self.clamp();
     }
@@ -415,7 +478,7 @@ impl List {
         (self.body().h / self.row_h(Kind::Item)).max(1) - 1
     }
 
-    pub fn paint(&mut self, cx: &mut Cx, totals: &mut dyn FnMut(u16) -> (String, u8), cell: &mut dyn FnMut(&Row, u16) -> Cell) {
+    pub fn paint(&mut self, cx: &mut Cx, totals: &mut dyn FnMut(u16) -> (String, bool), cell: &mut dyn FnMut(&Row, u16) -> Cell) {
         let th = cx.th;
         cx.cv.fill(self.rect, th.bg);
         let cols = self.col_rects();
@@ -443,17 +506,12 @@ impl List {
                 let sel = self.sel.contains(&row.key);
                 if row.kind == Kind::Group {
                     let c = cell(&row, self.defs[0].id);
-                    cx.tx.draw(cx.cv, r.inset(self.d(17) - self.hscroll, self.d(4), 0, 0), &c.text, font::UI16, th.text, Al::L);
+                    cx.tx.draw(cx.cv, r.inset(self.d(16) - self.hscroll, self.d(4), 0, 0), &c.text, font::UI16, th.text, Al::L);
                     if let Some(r) = Some(r) {
                         // Column rules continue through group headers on the big list.
                         for (id, x, w) in &cols {
-                            let t = cell(&row, *id);
-                            if t.heat > 0 {
-                                cx.cv.fill(Rect::new(*x, r.y, *w, r.h), th.heat[(t.heat - 1).min(1) as usize]);
-                                cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.heat_line[(t.heat - 1).min(1) as usize]);
-                            } else {
-                                cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
-                            }
+                            let _ = id;
+                            cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
                         }
                     }
                     continue;
@@ -474,9 +532,9 @@ impl List {
                     }
                     let c = cell(&row, id);
                     if c.heat > 0 {
-                        let k = (c.heat - 1).min(1) as usize;
-                        cx.cv.fill(cr, if sel || hov { th.heat_hover[k] } else { th.heat[k] });
-                        cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), if sel || hov { th.heat_line_hover[k] } else { th.heat_line[k] });
+                        let k = (c.heat - 1).min(4) as usize;
+                        cx.cv.fill(cr, th.heat[k]);
+                        cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.heat_line[k]);
                     } else if self.big {
                         cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
                     }
@@ -487,13 +545,13 @@ impl List {
                         let ind = if row.kind == Kind::Child { self.d(16) } else { 0 };
                         if self.big {
                             if let Some(e) = row.expand {
-                                let gr = Rect::new(x + self.d(12), r.y, self.d(20), r.h);
+                                let gr = Rect::new(x + self.d(11), r.y, self.d(20), r.h);
                                 // DirectUI strokes this chevron heavier than the font does.
                                 for _ in 0..2 {
                                     cx.tx.draw(cx.cv, gr, if e { "\u{E70D}" } else { "\u{E76C}" }, font::I12, th.chev, Al::C);
                                 }
                             }
-                            l = x + ind + self.d(37);
+                            l = x + ind + self.d(36);
                         }
                         if let Some(ic) = c.icon {
                             if l + cx.ipx <= x + w {
@@ -537,31 +595,41 @@ impl List {
                     if !cx.cv.visible(r) {
                         continue;
                     }
-                    let (tot, heat) = if self.big { totals(id) } else { (String::new(), 0) };
+                    // A contended resource (over 95%) gets a brighter label.
+                    let (tot, busy) = if self.big { totals(id) } else { (String::new(), false) };
                     let hov = self.hover_col == Some(id) || self.drag_col.is_some_and(|c| c.0 == id);
-                    if heat > 0 {
-                        cx.cv.fill(r, if hov { th.heat_hover[(heat - 1) as usize] } else { th.heat[(heat - 1) as usize] });
-                    } else if hov {
+                    if hov {
                         cx.cv.fill(r, th.hover);
                     }
                     let def = self.def(id);
                     if self.sort == id {
                         let g = if self.desc { "\u{E70D}" } else { "\u{E70E}" };
-                        let y = if self.big { self.d(4) } else { self.d(-1) };
-                        cx.tx.draw(cx.cv, Rect::new(r.x, r.y + y, r.w, self.d(9)), g, font::I8, th.label, Al::C);
+                        // Resource columns keep the arrow in a 17 px gutter on the left,
+                        // the others centre it in what their margins leave over.
+                        let a = if !self.big {
+                            Rect::new(r.x, r.y - self.d(1), r.w, self.d(9))
+                        } else if def.right && def.min > 30 {
+                            Rect::new(r.x + self.d(6), r.y + self.d(5), self.d(17), self.d(9))
+                        } else {
+                            let e = self.d(if id == self.defs[0].id { 14 } else { 11 });
+                            Rect::new(r.x + self.d(4), r.y + self.d(5), r.w - self.d(4) - e, self.d(9))
+                        };
+                        for _ in 0..if self.big { 2 } else { 1 } {
+                            cx.tx.draw(cx.cv, a, g, font::I8, th.dim, Al::C);
+                        }
                     }
-                    let (p, q) = (if id == self.defs[0].id && self.big { self.d(16) } else if self.big { self.d(6) } else { self.d(7) }, self.d(7));
+                    let (p, q) = (if id == self.defs[0].id && self.big { self.d(15) } else if self.big { self.d(6) } else { self.d(7) }, self.d(7));
                     if self.big {
                         if !tot.is_empty() {
                             cx.tx.draw(cx.cv, Rect::new(r.x + p, r.y + self.d(5), r.w - p - q, self.d(22)), &tot, font::UI16, th.text, Al::R);
                         }
                         let t = Rect::new(r.x + p, r.y + self.d(28), r.w - p - q, self.d(18));
-                        cx.tx.draw(cx.cv, t, def.title, font::UI, th.dim, if def.right { Al::R } else { Al::L });
+                        cx.tx.draw(cx.cv, t, def.title, font::UI, if busy { th.text } else { th.dim }, if def.right { Al::R } else { Al::L });
                     } else {
                         let t = Rect::new(r.x + p, r.y, r.w - p - q, r.h);
                         cx.tx.draw(cx.cv, t, def.title, font::UI, th.dim, if def.right { Al::R } else { Al::L });
                     }
-                    cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), if heat > 0 { th.heat_line[(heat - 1) as usize] } else { th.line });
+                    cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.line);
                 }
                 cx.cv.fill(Rect::new(hr.x, hr.b() - line, hr.w, line), th.line);
             });

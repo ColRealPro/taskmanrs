@@ -145,6 +145,7 @@ impl Engine {
                 let _ = meta.send(fresh);
             }
             let wins = app_windows();
+            perf.all = v.iter().fold((0.0, 0.0, 0.0), |a, p| (a.0 + p.mem as f64, a.1 + p.disk, a.2 + p.net));
             if n == 0 {
                 // Names and memory are ready long before GPU/disk/adapter discovery.
                 if let Some(Ok((s, l))) = early.take().map(|t| t.join()) {
@@ -206,6 +207,8 @@ impl Engine {
     }
     /// Names, icons and security details, in that order so text is right first.
     fn meta_loop(self: Arc<Self>, rx: mpsc::Receiver<Vec<Arc<Static>>>) {
+        // SAFETY: this thread lives as long as the program.
+        let _ = unsafe { windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED) };
         let px = self.icon_px.load(Relaxed);
         self.add_icon(icons::generic(px).unwrap_or_else(|| vec![0; (px * px) as usize].into()));
         // Id 1: what service hosts show on the Processes page.
@@ -213,6 +216,7 @@ impl Engine {
         let sys = expand("%SystemRoot%").to_lowercase();
         let mut names: HashMap<String, Arc<FileInfo>> = HashMap::new();
         let mut pics: HashMap<String, u32> = HashMap::new();
+        let mut apps: HashMap<String, String> = HashMap::new();
         let packaged = |s: &Static| -> Option<Arc<packages::Package>> {
             let low = s.path.to_lowercase();
             if s.path.is_empty() || low.starts_with(&sys) && !low.contains("\\systemapps\\") {
@@ -261,6 +265,18 @@ impl Engine {
                 self.post(WM_META);
             }
             let t2 = t.elapsed();
+            for s in &todo {
+                // Without a description of its own a program keeps its file name.
+                let n = if names[&s.path].desc.is_empty() { None } else { packages::start_name(&s.path) };
+                apps.insert(s.path.clone(), n.unwrap_or_default());
+            }
+            for s in &batch {
+                let _ = s.app.set(apps.get(&s.path).cloned().unwrap_or_default());
+            }
+            if batch.len() > 50 {
+                crate::mark(&format!("start menu names {:?}", t.elapsed() - t2));
+            }
+            self.post(WM_META);
             for s in &batch {
                 s.detail();
             }
@@ -271,6 +287,7 @@ impl Engine {
             // Processes without a path must not share one name.
             names.remove("");
             pics.remove("");
+            apps.remove("");
         }
     }
 }

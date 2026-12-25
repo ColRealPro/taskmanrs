@@ -29,10 +29,10 @@ pub struct Theme {
     pub nav_sel: Color,
     pub accent: Color,
     pub on_accent: Color,
-    pub heat: [Color; 2],
-    pub heat_hover: [Color; 2],
-    pub heat_line: [Color; 2],
-    pub heat_line_hover: [Color; 2],
+    /// Heat map levels, translucent so hover and selection show through.
+    pub heat: [Color; 5],
+    /// Column rules laid over a heat cell of each level.
+    pub heat_line: [Color; 5],
     /// Column rule drawn over any plain row background
     pub rule: Color,
     pub card: Color,
@@ -86,7 +86,8 @@ impl Theme {
         let k = |a: f32| Color::rgb(0).alpha(a);
         if dark {
             let bg = c(0x191919);
-            let heat = |a: f32, over: Color| p[5].alpha(a).over(over);
+            // Each cell is painted twice, so the table's alpha a covers 1 - (1 - a)^2.
+            let heat = |c: Color, a: u32| c.alpha(1.0 - (1.0 - a as f32 / 255.0).powi(2));
             Theme {
                 dark,
                 mica,
@@ -104,10 +105,8 @@ impl Theme {
                 nav_sel: w(0.0605),
                 accent: p[1],
                 on_accent: c(0),
-                heat: [heat(0.31, bg), heat(0.70, bg)],
-                heat_hover: [heat(0.36, c(0x272727)), heat(0.72, c(0x272727))],
-                heat_line: [c(0x404040).alpha(0.515).over(heat(0.31, bg)), c(0x4a4a4a).alpha(0.42).over(heat(0.70, bg))],
-                heat_line_hover: [c(0x4b4b4b).alpha(0.53).over(heat(0.36, c(0x272727))), c(0x565656).alpha(0.42).over(heat(0.72, c(0x272727)))],
+                heat: [heat(p[5], 0x2b), heat(p[5], 0x73), heat(p[5], 0xba), p[5], p[4]],
+                heat_line: [c(0x404040).alpha(0.515), c(0x4a4a4a).alpha(0.42), c(0x505050).alpha(0.37), c(0x525252).alpha(0.35), c(0x525252).alpha(0.35)],
                 rule: w(0.0875),
                 card: w(0.0512),
                 card_hover: w(0.0837),
@@ -132,7 +131,7 @@ impl Theme {
             }
         } else {
             let bg = c(0xffffff);
-            let heat = |a: f32, over: Color| p[0].alpha(a).over(over);
+            let heat = |c: Color, a: u32| c.alpha(1.0 - (1.0 - a as f32 / 255.0).powi(2));
             Theme {
                 dark,
                 mica,
@@ -150,10 +149,8 @@ impl Theme {
                 nav_sel: k(0.0373),
                 accent: p[4],
                 on_accent: c(0xffffff),
-                heat: [heat(0.38, bg), heat(0.85, bg)],
-                heat_hover: [heat(0.48, c(0xf5f5f5)), heat(0.92, c(0xf5f5f5))],
-                heat_line: [k(0.06).over(heat(0.38, bg)), k(0.08).over(heat(0.85, bg))],
-                heat_line_hover: [k(0.06).over(heat(0.48, c(0xf5f5f5))), k(0.08).over(heat(0.92, c(0xf5f5f5)))],
+                heat: [heat(p[1], 0x1f), heat(p[1], 0x54), heat(p[1], 0xa8), p[1], heat(p[2], 0xe0)],
+                heat_line: [k(0.06), k(0.08), k(0.08), k(0.08), k(0.08)],
                 rule: k(0.102),
                 card: w(0.70),
                 card_hover: Color::rgb(0xf9f9f9).alpha(0.5),
