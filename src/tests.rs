@@ -149,7 +149,7 @@ fn lock_refuses_other_processes() {
     assert!(find(other.pid()).is_some());
     actions::kill(mine.pid()).unwrap();
 }
-/// Same code as the real thing, against a scratch key and folder.
+/// Same code as the real thing, against scratch keys and a scratch folder.
 #[test]
 fn replace_and_restore() {
     use replace::*;
@@ -157,33 +157,70 @@ fn replace_and_restore() {
     use windows::Win32::System::Registry::*;
     let id = format!("taskmanrs-selftest-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&id);
-    let p = Place { root: HKEY_CURRENT_USER, key: format!("Software\\{id}\\taskmgr.exe"), dir: tmp.to_string_lossy().into() };
+    let mut p = Place { root: HKEY_CURRENT_USER, key: format!("Software\\{id}\\taskmgr.exe"), app: format!("Software\\{id}\\app"), dir: tmp.to_string_lossy().into(), check: |_| Ok(()) };
     let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
-    let raw = || Key::open(p.root, &p.key).and_then(|k| k.str("Debugger"));
+    let key = p.key.clone();
+    let raw = || Key::open(HKEY_CURRENT_USER, &key).and_then(|k| k.str("Debugger"));
+    let app = p.app.clone();
+    let clean = |p: &Place| raw().is_none() && Key::open(HKEY_CURRENT_USER, &app).is_none() && !std::path::Path::new(&p.dir).exists();
 
-    assert_eq!(p.state(), State::Off);
+    // A file the antivirus rejects never becomes the redirect.
+    p.check = |_| Err(ERROR_VIRUS_INFECTED);
+    assert_eq!(p.install(&me), Err(ERROR_VIRUS_INFECTED));
+    assert!(clean(&p));
+    // Nor does one that vanishes after passing.
+    p.check = |f| std::fs::remove_file(f).map_err(|_| 1);
+    assert!(p.install(&me).is_err() && clean(&p));
+
+    p.check = |_| Ok(());
     p.install(&me).unwrap();
     assert_eq!((p.state(), raw()), (State::On, Some(format!("\"{}\"", p.exe()))));
     assert_eq!(std::fs::read(p.exe()).unwrap(), std::fs::read(&me).unwrap());
     // Updating in place, and from the installed copy itself.
     p.install(&me).unwrap();
     p.install(&p.exe()).unwrap();
-    p.remove().unwrap();
-    assert!(Key::open(p.root, &p.key).is_none() && !tmp.exists());
+    // A rejected update keeps the working copy.
+    p.check = |_| Err(ERROR_VIRUS_INFECTED);
+    assert!(p.install(&me).is_err());
+    assert!(p.state() == State::On && std::path::Path::new(&p.exe()).exists());
+    // If the copy is gone by then, the redirect goes too.
+    std::fs::remove_file(p.exe()).unwrap();
+    assert!(p.install(&me).is_err() && clean(&p));
 
-    // Another tool's redirect survives a round trip.
-    let v: Vec<u8> = wide("other.exe").iter().flat_map(|c| c.to_le_bytes()).collect();
+    // The .reg file alone is enough to undo it.
+    p.check = |_| Ok(());
+    p.install(&me).unwrap();
+    std::fs::remove_file(p.exe()).unwrap();
+    assert!(std::process::Command::new("reg").args(["import", &p.undo_file()]).output().unwrap().status.success());
+    assert_eq!(p.state(), State::Off);
+    p.install(&me).unwrap();
+    p.restore().unwrap();
+    assert!(raw().is_none() && std::path::Path::new(&p.exe()).exists());
+    p.remove().unwrap();
+    assert!(clean(&p));
+
+    // Another tool's redirect survives a round trip, by either way back.
+    let other = r#""C:\Other Tool\x.exe" /t"#;
+    let v: Vec<u8> = wide(other).iter().flat_map(|c| c.to_le_bytes()).collect();
     Key::create(p.root, &p.key).unwrap().set("Debugger", REG_SZ, &v).unwrap();
-    assert_eq!(p.state(), State::Other("other.exe".into()));
+    assert_eq!(p.state(), State::Other(other.into()));
     p.install(&me).unwrap();
     assert_eq!(p.state(), State::On);
+    assert!(std::process::Command::new("reg").args(["import", &p.undo_file()]).output().unwrap().status.success());
+    assert_eq!(raw().as_deref(), Some(other));
+    p.install(&me).unwrap();
     p.remove().unwrap();
-    assert_eq!(raw().as_deref(), Some("other.exe"));
+    assert_eq!(raw().as_deref(), Some(other));
     // Removing when it is not ours changes nothing.
     p.remove().unwrap();
-    assert_eq!(raw().as_deref(), Some("other.exe"));
+    assert_eq!(raw().as_deref(), Some(other));
     let k = wide(&format!("Software\\{id}"));
     unsafe {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, windows::core::PCWSTR(k.as_ptr()));
     }
+}
+/// A Windows file passes the real scan; also shows that the scan can run here.
+#[test]
+fn defender_scan_accepts_a_system_file() {
+    assert_eq!(replace::scan("C:\\Windows\\System32\\whoami.exe"), Ok(()));
 }

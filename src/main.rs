@@ -43,6 +43,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let num = |k: &str| val(k).and_then(|v| v.parse::<i64>().ok());
+    // The installer making sure this file is allowed to run.
+    if args.iter().any(|a| a == "--check") {
+        return;
+    }
     if let Some(t) = num("--history") {
         return history::helper(t);
     }
@@ -57,10 +61,10 @@ fn main() {
     if quiet || args.iter().any(|a| a == "--lock") {
         sys::util::lock_to(val("--lock").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect());
     }
-    for (flag, on) in [("--install", true), ("--uninstall", false)] {
-        if args.iter().any(|a| a == flag) {
-            std::process::exit(sys::replace::apply(on).err().unwrap_or(0) as i32);
-        }
+    if let Some(act) = sys::replace::Act::parse(&args) {
+        // The elevated copy must not ask again.
+        let r = if args.iter().any(|a| a == "--elevated") { sys::replace::apply(act) } else { sys::replace::set(act) };
+        std::process::exit(r.err().unwrap_or(0) as i32);
     }
     unsafe {
         if let Ok(h) = FindWindowW(win::CLASS, None) {

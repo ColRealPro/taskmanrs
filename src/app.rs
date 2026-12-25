@@ -135,6 +135,7 @@ pub struct App {
     hist_gen: u32,
     caret: bool,
     pub replaced: replace::State,
+    replacing: bool,
     svc_icon: u32,
     user_icon: u32,
     app_icon: Option<crate::sys::icons::Pix>,
@@ -173,7 +174,7 @@ impl App {
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
             overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_state: 0, hist_gen: 0, caret: false,
-            replaced: replace::State::Off, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
+            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
             dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
         }
     }
@@ -463,6 +464,7 @@ impl App {
                 }
                 "expand" => self.cmd(Cmd::ExpandAll),
                 "replaced" => self.replaced = replace::State::On,
+                "replacing" => self.replacing = true,
                 "cards" => self.cards = [true; 4],
                 "eco" => self.eco(),
                 "columns" => self.columns(),
@@ -1157,6 +1159,7 @@ impl App {
                         let label = match id {
                             6 => "Reset",
                             7 => "Give feedback",
+                            _ if self.replacing => "Checking",
                             _ if self.replaced == replace::State::On => "Restore",
                             _ => "Replace",
                         };
@@ -2737,14 +2740,21 @@ impl App {
                 }));
             }
             Cmd::ReplaceTm => {
-                let on = self.replaced != replace::State::On;
+                if self.replacing {
+                    return;
+                }
+                let act = if self.replaced == replace::State::On { replace::Act::Restore } else { replace::Act::Install };
                 let go = move |a: &mut App| {
-                    a.eng.job(move || replace::set(on), |a, r| {
+                    a.replacing = true;
+                    a.inv();
+                    a.eng.job(move || replace::set(act), |a, r| {
+                        a.replacing = false;
                         a.replaced = replace::state();
                         a.inv();
                         match r {
                             // The UAC prompt was declined.
                             Ok(()) | Err(1223) => {}
+                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::info("Your antivirus blocked this app", &["Nothing was changed, and Windows still opens its own Task Manager.", "If you trust this app, report it as a false positive or allow it in your antivirus, then try again."])),
                             Err(e) => a.error("Replace Task Manager", e),
                         }
                     })

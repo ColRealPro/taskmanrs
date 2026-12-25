@@ -4,7 +4,16 @@
 //! A `Debugger` value there makes it start that program instead, which covers
 //! Ctrl+Shift+Esc, Ctrl+Alt+Del, the taskbar menu and Run. taskmgr.exe itself is
 //! never modified.
+//!
+//! The danger is a redirect to a program that is not there: Windows then opens
+//! nothing at all. So the copy has to pass the antivirus and run before the
+//! redirect is written, a failure undoes everything, and a .reg file beside the
+//! copy turns it off without needing this program.
 use super::util::*;
+use std::os::windows::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 use windows::Win32::System::Registry::*;
 
 const KEY: &str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\Image File Execution Options\\taskmgr.exe";
@@ -12,6 +21,9 @@ const VALUE: &str = "Debugger";
 /// Another tool's redirect, put back when ours is removed.
 const PREVIOUS: &str = "TaskManRsPrevious";
 const EXE: &str = "taskmanrs.exe";
+const UNDO: &str = "Restore Task Manager.reg";
+/// What Windows reports when an antivirus blocks a file.
+pub const ERROR_VIRUS_INFECTED: u32 = 225;
 
 #[derive(Clone, PartialEq, Debug, Default)]
 pub enum State {
@@ -25,16 +37,25 @@ pub enum State {
 pub struct Place {
     pub root: HKEY,
     pub key: String,
+    /// The entry in Settings > Installed apps.
+    pub app: String,
     pub dir: String,
+    /// Decides whether a copy may be used.
+    pub check: fn(&str) -> Result<(), u32>,
+}
+/// From the machine registry, not the environment, which a user can change.
+fn program_files() -> String {
+    Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion").and_then(|k| k.str("ProgramFilesDir")).unwrap_or_else(|| "C:\\Program Files".into())
 }
 impl Place {
     pub fn system() -> Place {
-        // From the machine registry, not the environment, which a user can change.
-        let pf = Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion").and_then(|k| k.str("ProgramFilesDir")).unwrap_or_else(|| "C:\\Program Files".into());
-        Place { root: HKEY_LOCAL_MACHINE, key: KEY.into(), dir: format!("{pf}\\TaskManRs") }
+        Place { root: HKEY_LOCAL_MACHINE, key: KEY.into(), app: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaskManRs".into(), dir: format!("{}\\TaskManRs", program_files()), check: vet }
     }
     pub fn exe(&self) -> String {
         format!("{}\\{EXE}", self.dir)
+    }
+    pub fn undo_file(&self) -> String {
+        format!("{}\\{UNDO}", self.dir)
     }
     fn command(&self) -> String {
         format!("\"{}\"", self.exe())
@@ -50,31 +71,76 @@ impl Place {
     /// folder is used so that neither a clean build nor an unprivileged program
     /// can change what Ctrl+Shift+Esc opens.
     pub fn install(&self, from: &str) -> Result<(), u32> {
-        let io = |e: std::io::Error| e.raw_os_error().unwrap_or(31) as u32;
         let to = self.exe();
         std::fs::create_dir_all(&self.dir).map_err(io)?;
-        if !from.eq_ignore_ascii_case(&to) {
-            let (new, old) = (format!("{to}.new"), format!("{to}.old"));
-            std::fs::copy(from, &new).map_err(io)?;
-            // A running copy cannot be overwritten, but it can be renamed.
-            let _ = std::fs::remove_file(&old);
-            if std::path::Path::new(&to).exists() {
-                std::fs::rename(&to, &old).map_err(io)?;
-            }
-            if let Err(e) = std::fs::rename(&new, &to) {
-                let _ = std::fs::rename(&old, &to);
-                return Err(io(e));
-            }
-            let _ = std::fs::remove_file(&old);
+        self.sweep();
+        let r = if from.eq_ignore_ascii_case(&to) { (self.check)(&to) } else { self.copy(from, &to) };
+        // From here on a failure must not leave Windows pointing at a bad file.
+        let r = r.and_then(|_| self.register()).and_then(|_| self.redirect());
+        let r = r.and_then(|_| if Path::new(&to).exists() { Ok(()) } else { Err(ERROR_VIRUS_INFECTED) });
+        if r.is_err() && !(self.state() == State::On && Path::new(&to).exists()) {
+            let _ = self.remove();
         }
+        r
+    }
+    /// The new file is checked under another name, so a rejected update leaves
+    /// the working copy alone.
+    fn copy(&self, from: &str, to: &str) -> Result<(), u32> {
+        let new = format!("{to}.new");
+        std::fs::copy(from, &new).map_err(io)?;
+        let r = (self.check)(&new).and_then(|_| {
+            // A running copy cannot be overwritten, but it can be renamed.
+            let old = self.aside(to);
+            let r = std::fs::rename(&new, to).map_err(io);
+            if let Some(o) = old {
+                match r {
+                    Ok(()) => drop_file(&o),
+                    Err(_) => drop(std::fs::rename(&o, to)),
+                }
+            }
+            r
+        });
+        let _ = std::fs::remove_file(&new);
+        r
+    }
+    fn aside(&self, f: &str) -> Option<String> {
+        let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_millis());
+        let o = format!("{f}.old{t}");
+        std::fs::rename(f, &o).ok().map(|_| o)
+    }
+    /// Copies replaced while they were still running.
+    fn sweep(&self) {
+        for e in std::fs::read_dir(&self.dir).into_iter().flatten().flatten() {
+            if e.file_name().to_string_lossy().starts_with(&format!("{EXE}.")) {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    /// Lists the program under Installed apps, as anything in Program Files should be.
+    fn register(&self) -> Result<(), u32> {
+        let k = Key::create(self.root, &self.app).map_err(|e| e.0)?;
+        for (n, v) in [("DisplayName", "TaskManRs".to_string()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "TaskManRs".into()), ("DisplayIcon", self.exe()), ("InstallLocation", self.dir.clone()), ("UninstallString", format!("{} --uninstall", self.command()))] {
+            k.set(n, REG_SZ, &bytes(&v)).map_err(|e| e.0)?;
+        }
+        for n in ["NoModify", "NoRepair"] {
+            k.set(n, REG_DWORD, &1u32.to_le_bytes()).map_err(|e| e.0)?;
+        }
+        Ok(())
+    }
+    fn redirect(&self) -> Result<(), u32> {
         let k = Key::create(self.root, &self.key).map_err(|e| e.0)?;
         if let State::Other(v) = self.state() {
             k.set(PREVIOUS, REG_SZ, &bytes(&v)).map_err(|e| e.0)?;
         }
+        // The way back is in place before the redirect is.
+        let old = k.str(PREVIOUS).map_or("-".to_string(), |v| format!("\"{}\"", v.replace('\\', "\\\\").replace('"', "\\\"")));
+        let root = if self.root == HKEY_LOCAL_MACHINE { "HKEY_LOCAL_MACHINE" } else { "HKEY_CURRENT_USER" };
+        let reg = format!("\u{feff}Windows Registry Editor Version 5.00\r\n\r\n; Makes Windows open its own Task Manager again.\r\n[{root}\\{}]\r\n\"{VALUE}\"={old}\r\n\"{PREVIOUS}\"=-\r\n", self.key);
+        std::fs::write(self.undo_file(), reg.encode_utf16().flat_map(|c| c.to_le_bytes()).collect::<Vec<u8>>()).map_err(io)?;
         k.set(VALUE, REG_SZ, &bytes(&self.command())).map_err(|e| e.0)
     }
-    /// Windows opens its own Task Manager again. The copy stays when in use.
-    pub fn remove(&self) -> Result<(), u32> {
+    /// Windows opens its own Task Manager again; the program stays installed.
+    pub fn restore(&self) -> Result<(), u32> {
         if self.state() == State::On {
             let k = Key::create(self.root, &self.key).map_err(|e| e.0)?;
             match k.str(PREVIOUS) {
@@ -84,36 +150,129 @@ impl Place {
                 }
                 None => k.unset(VALUE).map_err(|e| e.0)?,
             }
-            // Leave no empty key behind, but keep one that holds anything else.
-            if k.values().is_empty() && k.subkeys().is_empty() {
-                let p = wide(&self.key);
-                unsafe {
-                    let _ = RegDeleteKeyW(self.root, windows::core::PCWSTR(p.as_ptr()));
-                }
+        }
+        // Leave no empty key behind, but keep one that holds anything else.
+        if Key::open(self.root, &self.key).is_some_and(|k| k.values().is_empty() && k.subkeys().is_empty()) {
+            self.delete_key(&self.key);
+        }
+        Ok(())
+    }
+    pub fn remove(&self) -> Result<(), u32> {
+        self.restore()?;
+        self.delete_key(&self.app);
+        let _ = std::fs::remove_file(self.undo_file());
+        self.sweep();
+        if std::fs::remove_file(self.exe()).is_err() {
+            // Still running, perhaps as this very process. The unique name means a
+            // later install is not caught by the pending deletion.
+            if let Some(o) = self.aside(&self.exe()) {
+                drop_file(&o);
             }
         }
-        for f in ["", ".old", ".new"] {
-            let _ = std::fs::remove_file(format!("{}{f}", self.exe()));
+        if std::fs::remove_dir(&self.dir).is_err() {
+            // Only takes effect if the folder is empty by then.
+            at_restart(&self.dir);
         }
-        let _ = std::fs::remove_dir(&self.dir);
         Ok(())
+    }
+    fn delete_key(&self, key: &str) {
+        let p = wide(key);
+        unsafe {
+            let _ = RegDeleteKeyW(self.root, windows::core::PCWSTR(p.as_ptr()));
+        }
+    }
+}
+fn io(e: std::io::Error) -> u32 {
+    e.raw_os_error().unwrap_or(31) as u32
+}
+fn drop_file(p: &str) {
+    if std::fs::remove_file(p).is_err() {
+        at_restart(p);
+    }
+}
+fn at_restart(p: &str) {
+    use windows::Win32::Storage::FileSystem::*;
+    let w = wide(p);
+    unsafe {
+        let _ = MoveFileExW(windows::core::PCWSTR(w.as_ptr()), None, MOVEFILE_DELAY_UNTIL_REBOOT);
     }
 }
 fn bytes(s: &str) -> Vec<u8> {
     wide(s).iter().flat_map(|c| c.to_le_bytes()).collect()
 }
+/// Runs a program without a window and returns its exit code.
+fn run(exe: &str, args: &[&str], limit: Duration) -> Result<i32, u32> {
+    const NO_WINDOW: u32 = 0x0800_0000;
+    let mut c = Command::new(exe).args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(io)?;
+    let t = Instant::now();
+    loop {
+        if let Some(s) = c.try_wait().map_err(io)? {
+            return Ok(s.code().unwrap_or(-1));
+        }
+        if t.elapsed() > limit {
+            let _ = c.kill();
+            return Err(1460);
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+/// Asks Microsoft Defender about a file. A report only: nothing is removed.
+pub fn scan(file: &str) -> Result<(), u32> {
+    let mp = format!("{}\\Windows Defender\\MpCmdRun.exe", program_files());
+    match run(&mp, &["-Scan", "-ScanType", "3", "-File", file, "-DisableRemediation"], Duration::from_secs(60)) {
+        // This scan ignores exclusions, so honour one the user has made.
+        Ok(2) if run(&mp, &["-CheckExclusion", "-Path", file], Duration::from_secs(10)) != Ok(0) => Err(ERROR_VIRUS_INFECTED),
+        // Another antivirus may be in charge; running the file covers that.
+        _ => Ok(()),
+    }
+}
+/// The antivirus has to accept the file and it has to run, twice: a cloud
+/// verdict can arrive a few seconds after the first start.
+fn vet(file: &str) -> Result<(), u32> {
+    let start = || match run(file, &["--check"], Duration::from_secs(15)) {
+        Ok(0) => Ok(()),
+        Ok(_) => Err(ERROR_VIRUS_INFECTED),
+        Err(2) | Err(5) => Err(ERROR_VIRUS_INFECTED),
+        Err(e) => Err(e),
+    };
+    scan(file)?;
+    start()?;
+    std::thread::sleep(Duration::from_secs(8));
+    scan(file)?;
+    start()
+}
 pub fn state() -> State {
     Place::system().state()
 }
-/// The privileged half, run directly or as `--install` / `--uninstall`.
-pub fn apply(on: bool) -> Result<(), u32> {
+#[derive(Clone, Copy, PartialEq)]
+pub enum Act {
+    Install,
+    Restore,
+    Uninstall,
+}
+impl Act {
+    const ALL: [(&'static str, Act); 3] = [("--install", Act::Install), ("--restore", Act::Restore), ("--uninstall", Act::Uninstall)];
+    pub fn parse(args: &[String]) -> Option<Act> {
+        Act::ALL.iter().find(|(f, _)| args.iter().any(|a| a == f)).map(|x| x.1)
+    }
+}
+/// The privileged half.
+pub fn apply(act: Act) -> Result<(), u32> {
     if locked() {
         return Err(5);
     }
     let p = Place::system();
-    if on { p.install(&std::env::current_exe().map_err(|_| 2u32)?.to_string_lossy()) } else { p.remove() }
+    match act {
+        Act::Install => p.install(&std::env::current_exe().map_err(io)?.to_string_lossy()),
+        Act::Restore => p.restore(),
+        Act::Uninstall => p.remove(),
+    }
 }
 /// Asks for elevation when needed and waits for the outcome.
-pub fn set(on: bool) -> Result<(), u32> {
-    if super::actions::is_elevated() { apply(on) } else { super::actions::run_admin(if on { "--install" } else { "--uninstall" }) }
+pub fn set(act: Act) -> Result<(), u32> {
+    if super::actions::is_elevated() {
+        return apply(act);
+    }
+    let flag = Act::ALL.iter().find(|x| x.1 == act).map_or("", |x| x.0);
+    super::actions::run_admin(&format!("{flag} --elevated"))
 }
