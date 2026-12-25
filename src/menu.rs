@@ -4,6 +4,7 @@ use crate::sys::util::wide;
 use std::cell::{Cell, RefCell};
 use windows::core::{w, PWSTR};
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Dwm::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Controls::*;
 use windows::Win32::UI::HiDpi::*;
@@ -182,6 +183,7 @@ impl Menu {
 
 // ---- drawing: the shell's immersive context menu, which Task Manager uses for every popup ---------
 const POPUP: i32 = 9;
+const BORDERS: i32 = 10;
 const SEPARATOR: i32 = 15;
 const ITEM: i32 = 27;
 fn theme() -> HTHEME {
@@ -207,7 +209,6 @@ fn font(t: HTHEME, dpi: i32, bold: bool) -> HFONT {
         if bold {
             f.lfWeight = 700;
         }
-        f.lfQuality = ANTIALIASED_QUALITY;
         CreateFontIndirectW(&f)
     }
 }
@@ -216,12 +217,18 @@ fn text_size(dc: HDC, s: &str) -> (i32, i32) {
     unsafe { DrawTextW(dc, &mut s.encode_utf16().collect::<Vec<_>>(), &mut r, DT_SINGLELINE | DT_CALCRECT) };
     (r.right, r.bottom)
 }
-/// The theme would pick its own font, which is never bold.
-unsafe extern "system" fn with_font(dc: HDC, s: PWSTR, n: i32, r: *mut RECT, fl: u32, f: LPARAM) -> i32 {
+/// The theme selects a regular font for the system's scale; `want` has the right height and weight.
+unsafe extern "system" fn scaled(dc: HDC, s: PWSTR, n: i32, r: *mut RECT, fl: u32, want: LPARAM) -> i32 {
     unsafe {
-        let old = SelectObject(dc, HGDIOBJ(f.0 as _));
-        let h = DrawTextW(dc, &mut std::slice::from_raw_parts(s.0, n.max(0) as usize).to_vec(), r, DRAW_TEXT_FORMAT(fl));
+        let mut l = LOGFONTW::default();
+        GetObjectW(GetCurrentObject(dc, OBJ_FONT), size_of::<LOGFONTW>() as i32, Some(&mut l as *mut _ as _));
+        let want = &*(want.0 as *const LOGFONTW);
+        (l.lfHeight, l.lfWeight) = (want.lfHeight, want.lfWeight);
+        let f = CreateFontIndirectW(&l);
+        let old = SelectObject(dc, f.into());
+        let h = DrawTextW(dc, std::slice::from_raw_parts_mut(s.0, n.max(0) as usize), r, DRAW_TEXT_FORMAT(fl));
         SelectObject(dc, old);
+        let _ = DeleteObject(f.into());
         h
     }
 }
@@ -234,13 +241,44 @@ fn say(t: HTHEME, to: HDC, f: HFONT, st: i32, s: &str, fl: DRAW_TEXT_FORMAT, r: 
         let mut p = std::ptr::null_mut();
         if let Ok(b) = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut p, None, 0) {
             let ob = SelectObject(dc, b.into());
-            let o = DTTOPTS { dwSize: size_of::<DTTOPTS>() as u32, dwFlags: DTTOPTS_FLAGS(DTT_COMPOSITED.0 | DTT_CALLBACK.0), pfnDrawTextCallback: Some(with_font), lParam: LPARAM(f.0 as isize), ..Default::default() };
+            let mut l = LOGFONTW::default();
+            GetObjectW(f.into(), size_of::<LOGFONTW>() as i32, Some(&mut l as *mut _ as _));
+            let o = DTTOPTS { dwSize: size_of::<DTTOPTS>() as u32, dwFlags: DTTOPTS_FLAGS(DTT_COMPOSITED.0 | DTT_CALLBACK.0), pfnDrawTextCallback: Some(scaled), lParam: LPARAM(&l as *const _ as isize), ..Default::default() };
+
             let _ = DrawThemeTextEx(t, dc, ITEM, st, &s.encode_utf16().collect::<Vec<_>>(), fl, &mut RECT { left: 0, top: 0, right: w, bottom: h }, Some(&o));
             let _ = AlphaBlend(to, r.left, r.top, w, h, dc, 0, 0, w, h, BLENDFUNCTION { SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8, ..Default::default() });
             SelectObject(dc, ob);
             let _ = DeleteObject(b.into());
         }
         let _ = DeleteDC(dc);
+    }
+}
+/// Gives the popup that shows `m` its small round corners and quiet border. An
+/// owner-drawn menu gets neither from Windows, so this is done with its first item.
+fn shape(m: HMENU, t: HTHEME) {
+    const MN_GETHMENU: u32 = 0x1E1;
+    const DONE: windows::core::PCWSTR = w!("TaskManRsMenuShape");
+    unsafe extern "system" fn each(h: HWND, l: LPARAM) -> windows::core::BOOL {
+        unsafe {
+            let (m, c) = *(l.0 as *const (HMENU, Option<COLORREF>));
+            let mut n = [0u16; 8];
+            let k = GetClassNameW(h, &mut n) as usize;
+            if n[..k] != *w!("#32768").as_wide() || SendMessageW(h, MN_GETHMENU, None, None).0 != m.0 as isize {
+                return true.into();
+            }
+            if GetPropW(h, DONE).is_invalid() {
+                if let Some(c) = c {
+                    let _ = DwmSetWindowAttribute(h, DWMWA_BORDER_COLOR, &c as *const _ as _, 4);
+                }
+                let _ = DwmSetWindowAttribute(h, DWMWA_WINDOW_CORNER_PREFERENCE, &DWMWCP_ROUNDSMALL as *const _ as _, 4);
+                let _ = SetPropW(h, DONE, Some(HANDLE(1 as _)));
+            }
+            false.into()
+        }
+    }
+    unsafe {
+        let a = (m, GetThemeColor(t, BORDERS, 0, TMT_FILLCOLORHINT).ok());
+        let _ = EnumThreadWindows(windows::Win32::System::Threading::GetCurrentThreadId(), Some(each), LPARAM(&a as *const _ as isize));
     }
 }
 pub fn measure(h: HWND, m: &mut MEASUREITEMSTRUCT) {
@@ -262,6 +300,8 @@ pub fn measure(h: HWND, m: &mut MEASUREITEMSTRUCT) {
         ReleaseDC(None, dc);
         let _ = CloseThemeData(t);
         m.itemWidth = (w + d(93)) as u32;
+        // The original measures vertically centred text in an empty box, which gives the lower half.
+        let hh = (hh + 1) / 2;
         m.itemHeight = (if hh == 13 { 12 } else { hh } + d(16) + if k.first { d(2) } else { 0 } + if k.last { d(2) } else { 0 }) as u32;
     });
 }
@@ -275,9 +315,14 @@ pub fn draw(h: HWND, i: &DRAWITEMSTRUCT) {
         FillRect(dc, &i.rcItem, br);
         let _ = DeleteObject(br.into());
         let t = theme();
+        shape(HMENU(i.hwndItem.0), t);
         let mut r = i.rcItem;
         r.top += if k.first { d(2) } else { 0 };
         r.bottom -= if k.last { d(2) } else { 0 };
+        if let Ok(m) = GetThemeMargins(t, Some(dc), ITEM, 1, TMT_CONTENTMARGINS, None) {
+            r.left += d(m.cxLeftWidth);
+            r.right -= d(m.cxRightWidth);
+        }
         if k.text.is_empty() {
             r.top += d(1);
             r.bottom -= 1;
@@ -285,10 +330,6 @@ pub fn draw(h: HWND, i: &DRAWITEMSTRUCT) {
         } else {
             let hot = on(ODS_SELECTED);
             let st = if on(ODS_DISABLED) || on(ODS_GRAYED) { 3 + hot as i32 } else { 1 + hot as i32 };
-            if let Ok(m) = GetThemeMargins(t, Some(dc), ITEM, st, TMT_CONTENTMARGINS, None) {
-                r.left += d(m.cxLeftWidth);
-                r.right -= d(m.cxRightWidth);
-            }
             let _ = DrawThemeBackground(t, dc, ITEM, st, &r, None);
             SetBkMode(dc, TRANSPARENT);
             let f = font(t, dpi, on(ODS_DEFAULT));
@@ -317,11 +358,11 @@ pub fn draw(h: HWND, i: &DRAWITEMSTRUCT) {
                 let _ = DeleteObject(f.into());
             };
             if on(ODS_CHECKED) {
-                if k.radio { glyph(0xE915, d(-16), d(8)) } else { glyph(0xF78C, d(-10), d(8)) }
+                if k.radio { glyph(0xE915, -d(16), d(8)) } else { glyph(0xF78C, -d(10), d(8)) }
             }
             if k.sub {
                 // An odd size keeps the arrow symmetric.
-                let s = d(-10);
+                let s = -d(10);
                 glyph(0xE974, if s & 1 == 0 { s - 1 } else { s }, r.right - d(20));
             }
         }
