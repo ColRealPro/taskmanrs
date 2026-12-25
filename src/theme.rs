@@ -124,7 +124,7 @@ impl Theme {
                 gpu: ch(0xde68f2, 0x7d008a),
                 grid: c(0x2c2c2c),
                 border: c(0x757575),
-                label: c(0x8f8f8f),
+                label: c(0xcdcdcd),
                 leaf: c(0x6ccb5f),
                 chev: c(0xd9d9d9),
                 critical: c(0xff99a4),

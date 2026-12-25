@@ -312,14 +312,9 @@ fn performance_texts() {
     assert_eq!((bits(0.0), bits(152e3), bits(5.7e6), bits(2.5e9)), ("0 Kbps".into(), "152 Kbps".into(), "5.7 Mbps".into(), "2.5 Gbps".into()));
     assert_eq!((ms(0.0), ms(0.04), ms(1.44), ms(99.94), ms(99.96), ms(1234.0)), ("0 ms".into(), "0 ms".into(), "1.4 ms".into(), "99.9 ms".into(), "100 ms".into(), "1,234 ms".into()));
 
-    assert_eq!(net_scale(0.0), (100e3, "100 Kbps".into()));
-    assert_eq!(net_scale(450e3), (500e3, "500 Kbps".into()));
-    assert_eq!(net_scale(27e6), (54e6, "54 Mbps".into()));
-    assert_eq!(net_scale(5e11), (100e9, "100 Gbps".into()));
-    assert_eq!(disk_scale(102_400.0), (102_400.0, "100 KB/s".into()));
-    assert_eq!(disk_scale(102_401.0), (512_000.0, "500 KB/s".into()));
-    assert_eq!(disk_scale(150.0 * M as f32), (250.0 * M as f32, "250 MB/s".into()));
-    assert_eq!((net_mark(0.0), net_mark(2e6), disk_mark(5.0 * M as f32)), (None, Some((0.75, "3.6 Mbps")), Some((0.7, "7 MB/s"))));
+    let scale = |t: &'static [Scale], v: f32| (pick(t, v).1, pick(t, v).3);
+    assert_eq!([0.0, 450e3, 2e6, 27e6, 5e11].map(|v| scale(&NET, v)), [("100 Kbps", ""), ("500 Kbps", "450 Kbps"), ("5 Mbps", "3.6 Mbps"), ("54 Mbps", "32 Mbps"), ("100 Gbps", "10 Gbps")]);
+    assert_eq!([102_400.0, 102_401.0, 5.0 * M as f32, 150.0 * M as f32].map(|v| scale(&DISK, v)), [("100 KB/s", ""), ("500 KB/s", "450 KB/s"), ("10 MB/s", "7 MB/s"), ("250 MB/s", "125 MB/s")]);
 
     let mut m = perf::Mem { speed_unit: "MHz", slot_info: vec![(0, 0), (16 * G, 3200)], in_use: 24 * G, compressed: G, squeezed: (3 * G, G), ..Default::default() };
     assert_eq!(slots_tip(&m), "Slot 1: empty\nSlot 2: 16.0 GB, 3200 MHz");

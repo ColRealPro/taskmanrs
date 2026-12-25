@@ -40,6 +40,8 @@ pub struct PerfUi {
     pub tips: Vec<(Rect, String)>,
     pub rect: Rect,
     content_h: i32,
+    /// Scale of each rate chart drawn so far, and the update it was chosen at.
+    level: Vec<(Res, usize, u32)>,
 }
 struct Info {
     title: String,
@@ -64,10 +66,6 @@ fn mem_unit(m: f64) -> (f64, &'static str, bool) {
         _ => (1073741824.0, "PB"),
     };
     (n, u, m / n < 100.0)
-}
-pub fn gb(v: u64) -> String {
-    let g = v as f64 / 1073741824.0;
-    digits(g, g < 100.0)
 }
 pub fn size(v: u64) -> String {
     let m = v as f64 / 1048576.0;
@@ -101,60 +99,7 @@ pub fn rate(v: f64) -> String {
     let (n, u) = if v > 999_999_999.0 { (1e9, "GB/s") } else if v > 999_999.0 { (1e6, "MB/s") } else { (1e3, "KB/s") };
     format!("{} {u}", num(v / n))
 }
-/// Chart maximum, its label, and the labelled line inside the chart as a share of the height.
-type Scale = (f32, &'static str, f32, &'static str);
-const NET: [Scale; 13] = [
-    (100e3, "100 Kbps", 0.0, ""),
-    (500e3, "500 Kbps", 0.9, "450 Kbps"),
-    (1e6, "1 Mbps", 0.8, "800 Kbps"),
-    (5e6, "5 Mbps", 0.75, "3.6 Mbps"),
-    (11e6, "11 Mbps", 0.7, "7.7 Mbps"),
-    (26e6, "26 Mbps", 0.65, "17 Mbps"),
-    (54e6, "54 Mbps", 0.6, "32 Mbps"),
-    (100e6, "100 Mbps", 0.5, "50 Mbps"),
-    (250e6, "250 Mbps", 0.45, "113 Mbps"),
-    (500e6, "500 Mbps", 0.4, "200 Mbps"),
-    (1e9, "1 Gbps", 0.3, "300 Mbps"),
-    (10e9, "10 Gbps", 0.2, "2 Gbps"),
-    (100e9, "100 Gbps", 0.1, "10 Gbps"),
-];
-const K: f32 = 1024.0;
-const DISK: [Scale; 10] = [
-    (100.0 * K, "100 KB/s", 0.0, ""),
-    (500.0 * K, "500 KB/s", 0.9, "450 KB/s"),
-    (K * K, "1 MB/s", 0.8, "800 KB/s"),
-    (10.0 * K * K, "10 MB/s", 0.7, "7 MB/s"),
-    (100.0 * K * K, "100 MB/s", 0.6, "60 MB/s"),
-    (250.0 * K * K, "250 MB/s", 0.5, "125 MB/s"),
-    (500.0 * K * K, "500 MB/s", 0.4, "200 MB/s"),
-    (K * K * K, "1 GB/s", 0.3, "300 MB/s"),
-    (10.0 * K * K * K, "10 GB/s", 0.2, "2 GB/s"),
-    (100.0 * K * K * K, "100 GB/s", 0.1, "10 GB/s"),
-];
-fn pick(t: &[Scale], m: f32) -> &Scale {
-    t.iter().find(|s| m <= s.0).unwrap_or(&t[t.len() - 1])
-}
-pub fn net_scale(m: f32) -> (f32, String) {
-    let s = pick(&NET, m);
-    (s.0, s.1.into())
-}
-pub fn disk_scale(m: f32) -> (f32, String) {
-    let s = pick(&DISK, m);
-    (s.0, s.1.into())
-}
-/// The labelled line of the chart `net_scale`/`disk_scale` chose for the same `m`.
-#[allow(dead_code)]
-pub fn net_mark(m: f32) -> Option<(f32, &'static str)> {
-    let s = pick(&NET, m);
-    (s.2 > 0.0).then_some((s.2, s.3))
-}
-#[allow(dead_code)]
-pub fn disk_mark(m: f32) -> Option<(f32, &'static str)> {
-    let s = pick(&DISK, m);
-    (s.2 > 0.0).then_some((s.2, s.3))
-}
 /// Tooltip of "Slots used".
-#[allow(dead_code)]
 pub fn slots_tip(m: &Mem) -> String {
     let mut t: Vec<String> = m.slot_info.iter().take(9).enumerate().map(|(i, s)| if s.0 == 0 { format!("Slot {}: empty", i + 1) } else { format!("Slot {}: {}, {} {}", i + 1, size(s.0), s.1, m.speed_unit) }).collect();
     if m.slot_info.len() > 9 {
@@ -163,7 +108,6 @@ pub fn slots_tip(m: &Mem) -> String {
     t.join("\n")
 }
 /// Tooltip of the "In use" part of the memory composition.
-#[allow(dead_code)]
 pub fn in_use_tip(m: &Mem) -> String {
     let mb = |v: f64| digits(v / 1048576.0, false);
     let (raw, packed) = (m.squeezed.0 as f64, m.squeezed.1 as f64);
@@ -184,64 +128,258 @@ pub fn span(st: &Settings) -> &'static str {
 /// One data series: history, dashed?, filled?
 struct Series<'a>(&'a Hist, bool, bool);
 
-fn chart(cx: &mut Cx, r: Rect, series: &[Series], max: f32, col: Chart, ticks: u32, small: bool) {
-    if r.w < 4 || r.h < 4 || !cx.cv.visible(r) {
+/// Points in a graph; the oldest sits on the left edge, the newest on the right.
+const PTS: i32 = 60;
+/// Sample points of a pixel that a line's round join covers: |x| + |y| < 0.5.
+const JOIN: u32 = {
+    let (mut m, mut k) = (0, 0);
+    while k < 32 {
+        let (x, y) = (k % 8 - 4, (k / 8 - 2) * 2);
+        if (if x < 0 { -x } else { x }) + (if y < 0 { -y } else { y }) < 4 {
+            m |= 1 << k;
+        }
+        k += 1;
+    }
+    m
+};
+
+/// Draws the way the system's chart control (chartv.dll, GDI+) does: whole-pixel
+/// points, 8 x 4 samples per pixel, series over the frame's left and top edges.
+/// `mark` is the reference line: its height in percent and its label.
+fn graph(cx: &mut Cx, r: Rect, series: &[Series], max: f32, mark: Option<(i32, &str)>, col: Chart, ticks: u32, small: bool) {
+    let (w, h) = (r.w, r.h);
+    if w < 4 || h < 4 || !cx.cv.visible(r) {
         return;
     }
     let th = cx.th;
     let l = cx.d(1).max(1);
     cx.cv.fill(r, th.bg);
-    let inner = r.inset(l, l, l, l);
-    let step = inner.w as f32 / (HIST - 1) as f32;
+    let at = |i: i32| ((i * (w - 1)) as f32 / (PTS - 1) as f32 + 0.5) as i32;
     if !small {
-        for i in 1..10 {
-            cx.cv.fill(Rect::new(inner.x, inner.y + inner.h * i / 10, inner.w, l), th.grid);
+        let step = if w > cx.d(420) { 3 } else { 10 };
+        for i in (0..PTS).rev().filter(|i| (i + ticks as i32 % step) % step == 0) {
+            cx.cv.fill(Rect::new(r.x + at(i), r.y, l, h).inter(&r), th.grid);
         }
-        let off = (ticks % 3) as f32;
-        for i in 0..=20 {
-            let x = inner.r() as f32 - (i as f32 * 3.0 + off) * step;
-            if x >= inner.x as f32 {
-                cx.cv.fill(Rect::new(x as i32, inner.y, l, inner.h), th.grid);
-            }
+        let n = if h > cx.d(60) { 10 } else { 5 };
+        for i in 1..n {
+            cx.cv.fill(Rect::new(r.x, r.b() - 1 - i * (h - 1) / n, w, l), th.grid);
         }
     }
-    cx.cv.with_clip(inner, |cv| {
+    if let Some((pct, s)) = mark {
+        let y = r.y + (h - 1) * (100 - pct) / 100;
+        cx.cv.fill(Rect::new(r.x + 2, y, w - 4, l), col.line);
+        cx.cv.fill(Rect::new(r.x + 1, y, 1, l), col.line.alpha(0.75));
+        cx.cv.fill(Rect::new(r.r() - 2, y, 1, l), col.line.alpha(0.75));
+        cx.tx.draw_at(cx.cv, Rect::new(r.x, y - cx.d(16), w - cx.d(5), cx.d(16)), y - cx.d(5), s, font::UI_SMALL, th.label, Al::R);
+    }
+    if !small {
+        cx.cv.frame(r, l, th.border);
+        let c = if th.dark { [0x828282, 0x7a7a7a] } else { [0x8d8d8d, 0x7e7e7e] }.map(Color::rgb);
+        for x in [r.x, r.r() - 1] {
+            cx.cv.fill(Rect::new(x, r.y, 1, 1), c[0]);
+            cx.cv.fill(Rect::new(x, r.b() - 1, 1, 1), c[1]);
+        }
+    }
+    let fill = col.fill.alpha(if small { 0.55 } else if th.dark { 0.4 } else { 77.0 / 255.0 });
+    cx.cv.with_clip(Rect::new(r.x, r.y, w - 1, h - 1), |cv| {
+        let mut m = vec![0u32; h as usize];
         for s in series {
-            let y = |v: f32| inner.b() as f32 - (v / max).clamp(0.0, 1.0) * (inner.h as f32 - 1.0) - 0.5;
-            let at = |px: f32| -> Option<f32> {
-                let a = ((inner.r() as f32 - px) / step).max(0.0);
-                let i = a as usize;
-                let v0 = s.0.ago(i)?;
-                let v1 = s.0.ago(i + 1).unwrap_or(v0);
-                if i + 1 > s.0.len {
-                    return None;
+            let y = |i: i32| h - 1 - ((s.0.ago((PTS - 1 - i) as usize).unwrap_or(0.0) as f64 / max as f64).clamp(0.0, 1.0) * (h - 1) as f64) as i32;
+            let p: Vec<(f32, f32)> = (0..PTS).map(|i| (at(i) as f32, y(i) as f32)).collect();
+            // An outline starts in the corner below the first point, and so do its dashes.
+            let path: Vec<_> = s.2.then_some((0.0, (h - 1) as f32)).into_iter().chain(p.iter().copied()).collect();
+            let lf = l as f32;
+            let d = if s.1 { dashes(&path, if small { lf } else { 3.0 * lf }, lf, lf) } else { vec![] };
+            let (mut i, mut j) = (0, 0);
+            for x in 0..w - 1 {
+                let fx = x as f32;
+                while i + 2 < p.len() && p[i + 1].0 < fx - 2.0 {
+                    i += 1;
                 }
-                Some(v0 + (v1 - v0) * a.fract())
-            };
-            let half = if small { 0.5 } else { 0.62 } * l as f32;
-            let mut prev: Option<f32> = None;
-            for x in inner.x..inner.r() {
-                let Some(v) = at(x as f32 + 0.5) else {
-                    prev = None;
-                    continue;
-                };
-                let yy = y(v);
                 if s.2 {
-                    cv.vspan(x, yy, inner.b() as f32, col.fill.alpha(if small { 0.55 } else { 0.5 }));
+                    area(cv, r, x, &p[i..], fill);
                 }
-                let (mut lo, mut hi) = (yy, yy);
-                if let Some(p) = prev {
-                    lo = lo.min(p);
-                    hi = hi.max(p);
+                if s.1 {
+                    while j < d.len() && d[j][1].0 < fx - 3.0 * lf {
+                        j += 1;
+                    }
+                    for q in d[j..].iter().take_while(|q| q[0].0 < fx + 3.0 * lf) {
+                        piece(&mut m, x, q);
+                    }
+                } else {
+                    for q in p[i..].windows(2).take_while(|q| q[0].0 < fx + 2.0 * lf) {
+                        stroke(&mut m, x, q[0], q[1], lf);
+                    }
+                    for q in p[1..p.len() - 1].iter().filter(|q| q.0 == fx) {
+                        m[q.1 as usize] |= JOIN;
+                    }
+                    if x == 0 && s.2 {
+                        m[p[0].1 as usize..].fill(u32::MAX);
+                    }
                 }
-                prev = Some(yy);
-                if !s.1 || ((x - inner.x) / (3 * l)) % 2 == 0 {
-                    cv.vspan(x, lo - half, hi + half, col.line);
+                for (y, k) in m.iter_mut().enumerate().filter(|k| *k.1 != 0) {
+                    cv.px(r.x + x, r.y + y as i32, col.line, k.count_ones() as f32 / 32.0);
+                    *k = 0;
                 }
             }
         }
     });
-    cx.cv.frame(r, l, if small { col.line } else { th.border });
+    if small {
+        cx.cv.frame(r, l, col.line);
+    }
+}
+/// Fills column `x` from the line down to the bottom.
+fn area(cv: &mut Canvas, r: Rect, x: i32, p: &[(f32, f32)], c: Color) {
+    let mut t = [i32::MAX; 8];
+    for (k, t) in t.iter_mut().enumerate() {
+        let sx = x as f32 - 0.5 + k as f32 / 8.0;
+        if let Some(q) = p.windows(2).find(|q| sx >= q[0].0 && sx < q[1].0) {
+            let y = q[0].1 + (sx - q[0].0) * (q[1].1 - q[0].1) / (q[1].0 - q[0].0);
+            *t = ((y + 0.5) * 4.0).ceil() as i32;
+        }
+    }
+    let n = t.iter().filter(|t| **t != i32::MAX).count() as f32;
+    if n == 0.0 {
+        return;
+    }
+    let (a, b) = (t.iter().min().unwrap() / 4, t.iter().filter(|t| **t != i32::MAX).max().unwrap() / 4);
+    for y in a..=b {
+        let k: i32 = t.iter().map(|t| (y * 4 + 4).saturating_sub(*t).clamp(0, 4)).sum();
+        cv.px(r.x + x, r.y + y, c, k as f32 / 32.0);
+    }
+    cv.fill(Rect::new(r.x + x, r.y + b + 1, 1, r.h - b - 1), c.alpha(n / 8.0));
+}
+/// Marks the samples of column `x` within a solid line, `l` wide along the minor axis.
+fn stroke(m: &mut [u32], x: i32, (ax, ay): (f32, f32), (bx, by): (f32, f32), l: f32) {
+    let (dx, dy) = (bx - ax, by - ay);
+    if dx == 0.0 && dy == 0.0 {
+        return;
+    }
+    let mut set = |j: i32, bits: u32| {
+        if j >= 0 && (j as usize) < m.len() * 4 {
+            m[j as usize / 4] |= bits << (j % 4 * 8);
+        }
+    };
+    let left = x as f32 - 0.5;
+    if dx.abs() >= dy.abs() {
+        for k in 0..8 {
+            let sx = left + k as f32 / 8.0;
+            if sx >= ax && sx < bx {
+                let y = ay + (sx - ax) * dy / dx + 0.5;
+                for j in ((y - l / 2.0) * 4.0).ceil() as i32..((y + l / 2.0) * 4.0).ceil() as i32 {
+                    set(j, 1 << k);
+                }
+            }
+        }
+    } else {
+        for j in ((ay.min(by) + 0.5) * 4.0).ceil() as i32..((ay.max(by) + 0.5) * 4.0).ceil() as i32 {
+            let c = ax + (j as f32 / 4.0 - 0.5 - ay) * dx / dy - left;
+            let e = |v: f32| (v * 8.0).ceil().clamp(0.0, 8.0) as u32;
+            set(j, (1 << e(c + l / 2.0)) - (1 << e(c - l / 2.0)));
+        }
+    }
+}
+/// A piece of a dashed line or of a join in one: a convex outline, points may repeat.
+type Piece = [(f32, f32); 5];
+/// The same as `stroke` for such a piece.
+fn piece(m: &mut [u32], x: i32, p: &Piece) {
+    let (lo, hi) = p.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.1), a.1.max(q.1)));
+    for y in (lo.floor() as i32).max(0)..=(hi.ceil() as i32).min(m.len() as i32 - 1) {
+        for k in 0..32 {
+            let (u, v) = (x as f32 - 0.499 + (k % 8) as f32 / 8.0, y as f32 - 0.499 + (k / 8) as f32 / 4.0);
+            let side = |i: usize| {
+                let (a, b) = (p[i], p[(i + 1) % 5]);
+                (b.0 - a.0) * (v - a.1) - (b.1 - a.1) * (u - a.0)
+            };
+            if (0..5).all(|i| side(i) >= 0.0) || (0..5).all(|i| side(i) <= 0.0) {
+                m[y as usize] |= 1 << k;
+            }
+        }
+    }
+}
+/// Cuts a polyline into dashes `on` long, `off` apart and `l` wide, with mitred
+/// corners cut off 5 widths from the point.
+fn dashes(p: &[(f32, f32)], on: f32, off: f32, l: f32) -> Vec<Piece> {
+    let (mut o, mut t) = (Vec::new(), 0.0);
+    let mut prev = (0.0, 0.0);
+    for q in p.windows(2) {
+        let (dx, dy) = (q[1].0 - q[0].0, q[1].1 - q[0].1);
+        let n = dx.hypot(dy);
+        if n == 0.0 {
+            continue;
+        }
+        let (dx, dy) = (dx / n, dy / n);
+        if t > 0.0 && t < on && prev != (0.0, 0.0) {
+            let k = if prev.0 * dy - prev.1 * dx > 0.0 { -l / 2.0 } else { l / 2.0 };
+            let v = q[0];
+            let (a, b) = ((-prev.1 * k, prev.0 * k), (-dy * k, dx * k));
+            let (mx, my) = (a.0 + b.0, a.1 + b.1);
+            let h = mx.hypot(my);
+            if h > 1e-4 {
+                let tip = l * l / 2.0 / h;
+                // Where the outer edges meet the point, or the cut across it.
+                let cut = |e: (f32, f32)| {
+                    let e0 = (e.0 * mx + e.1 * my) / h;
+                    let s = if tip > 5.0 * l { (5.0 * l - e0) / (tip - e0) } else { 1.0 };
+                    let r = (tip * mx / h - e.0, tip * my / h - e.1);
+                    (v.0 + e.0 + r.0 * s, v.1 + e.1 + r.1 * s)
+                };
+                o.push([v, (v.0 + a.0, v.1 + a.1), cut(a), cut(b), (v.0 + b.0, v.1 + b.1)]);
+            }
+        }
+        prev = (dx, dy);
+        let (nx, ny) = (-dy * l / 2.0, dx * l / 2.0);
+        let mut a = 0.0;
+        while a < n {
+            let b = if t < on { (a + on - t).min(n) } else { (a + on + off - t).min(n) };
+            if t < on && b > a {
+                let f = |v: f32, s: f32| (q[0].0 + dx * v + nx * s, q[0].1 + dy * v + ny * s);
+                o.push([f(a, 1.0), f(b, 1.0), f(b, -1.0), f(a, -1.0), f(a, -1.0)]);
+            }
+            t += b - a;
+            if t >= on + off - 1e-4 {
+                t = 0.0;
+            }
+            a = if b > a { b } else { n };
+        }
+    }
+    o
+}
+
+/// Chart scale: maximum, its label, height of the reference line in percent and its label.
+pub type Scale = (f32, &'static str, i32, &'static str);
+const KB: f32 = 1024.0;
+pub const DISK: [Scale; 10] = [
+    (100.0 * KB, "100 KB/s", 0, ""),
+    (500.0 * KB, "500 KB/s", 90, "450 KB/s"),
+    (KB * KB, "1 MB/s", 80, "800 KB/s"),
+    (10.0 * KB * KB, "10 MB/s", 70, "7 MB/s"),
+    (100.0 * KB * KB, "100 MB/s", 60, "60 MB/s"),
+    (250.0 * KB * KB, "250 MB/s", 50, "125 MB/s"),
+    (500.0 * KB * KB, "500 MB/s", 40, "200 MB/s"),
+    (KB * KB * KB, "1 GB/s", 30, "300 MB/s"),
+    (10.0 * KB * KB * KB, "10 GB/s", 20, "2 GB/s"),
+    (100.0 * KB * KB * KB, "100 GB/s", 10, "10 GB/s"),
+];
+pub const NET: [Scale; 13] = [
+    (100e3, "100 Kbps", 0, ""),
+    (500e3, "500 Kbps", 90, "450 Kbps"),
+    (1e6, "1 Mbps", 80, "800 Kbps"),
+    (5e6, "5 Mbps", 75, "3.6 Mbps"),
+    (11e6, "11 Mbps", 70, "7.7 Mbps"),
+    (26e6, "26 Mbps", 65, "17 Mbps"),
+    (54e6, "54 Mbps", 60, "32 Mbps"),
+    (100e6, "100 Mbps", 50, "50 Mbps"),
+    (250e6, "250 Mbps", 45, "113 Mbps"),
+    (500e6, "500 Mbps", 40, "200 Mbps"),
+    (1e9, "1 Gbps", 30, "300 Mbps"),
+    (10e9, "10 Gbps", 20, "2 Gbps"),
+    (100e9, "100 Gbps", 10, "10 Gbps"),
+];
+
+/// Smallest scale holding `m`.
+pub fn pick(t: &[Scale], m: f32) -> &Scale {
+    t.iter().find(|v| m <= v.0).unwrap_or(&t[t.len() - 1])
 }
 
 pub fn resources(p: &Perf) -> Vec<Res> {
@@ -254,7 +392,7 @@ pub fn resources(p: &Perf) -> Vec<Res> {
 
 impl PerfUi {
     pub fn new() -> PerfUi {
-        PerfUi { sel: Res::Cpu, side_w: 250, side_scroll: 0, scroll: 0, summary: 0, hover: PHit::None, engines: [0; 4], engines_for: 0, zones: Vec::new(), tips: Vec::new(), rect: Rect::default(), content_h: 0 }
+        PerfUi { sel: Res::Cpu, side_w: 250, side_scroll: 0, scroll: 0, summary: 0, hover: PHit::None, engines: [0; 4], engines_for: 0, zones: Vec::new(), tips: Vec::new(), rect: Rect::default(), content_h: 0, level: Vec::new() }
     }
     pub fn hit(&self, x: i32, y: i32) -> PHit {
         self.zones.iter().rev().find(|z| z.0.has(x, y)).map_or(PHit::None, |z| z.1)
@@ -337,7 +475,7 @@ impl PerfUi {
                     Res::Disk(d) => (th.disk, p.disks.iter().filter(|x| x.index == *d).map(|d| Series(&d.h_active, false, true)).collect(), 100.0),
                     Res::Net(l) => {
                         let n = p.nets.iter().find(|n| n.luid == *l);
-                        let m = n.map_or(1.0, |n| net_scale(n.h_send.max().max(n.h_recv.max())).0);
+                        let m = n.map_or(1.0, |n| pick(&NET, n.h_send.max().max(n.h_recv.max())).0);
                         (th.net, n.iter().flat_map(|n| [Series(&n.h_recv, false, true), Series(&n.h_send, true, false)]).collect(), m)
                     }
                     Res::Gpu(l) => (th.gpu, p.gpus.iter().filter(|g| g.luid == *l).map(|g| Series(&g.hist, false, true)).collect(), 100.0),
@@ -345,7 +483,7 @@ impl PerfUi {
                 let mut x = q.x + cx.d(20);
                 if st.side_graphs != 0 {
                     let g = Rect::new(x, q.y + cx.d(10), cx.d(60), cx.d(45));
-                    chart(cx, g, &series, max, col, p.ticks, true);
+                    graph(cx, g, &series, max, None, col, p.ticks, true);
                     x += cx.d(70);
                 } else {
                     let v = series.first().map_or(0.0, |s| s.0.last() / max).clamp(0.0, 1.0);
@@ -374,269 +512,280 @@ impl PerfUi {
     }
 
     fn pick_engines(&mut self, g: &Gpu) {
-        if self.engines_for == g.luid {
-            return;
+        if self.engines_for != g.luid {
+            self.engines_for = g.luid;
+            self.engines = [0, 1, 2, 3];
         }
-        self.engines_for = g.luid;
-        let mut used = Vec::new();
-        for (k, want) in ["3D", "Copy", "Video Encode", "Video Decode"].iter().enumerate() {
-            let i = g.engines.iter().position(|e| e.name == *want).filter(|i| !used.contains(i)).or_else(|| (0..g.engines.len()).find(|i| !used.contains(i))).unwrap_or(0);
-            used.push(i);
-            self.engines[k] = i;
+    }
+    /// Least height of the resource's graphs with their captions, in dp.
+    fn chart_min(&self, p: &Perf, st: &Settings) -> i32 {
+        match self.sel {
+            Res::Cpu if st.cpu_graph != 0 => {
+                let n = if st.cpu_graph == 2 { p.cpu.nodes.len() } else { p.cpu.per.len() }.max(1);
+                if n >= HEAT { 180 } else { 27 + 80 * grid(n as i32).0 }
+            }
+            Res::Cpu | Res::Net(_) => 111,
+            Res::Mem => 201,
+            Res::Disk(_) => 215,
+            Res::Gpu(l) => p.gpus.iter().find(|g| g.luid == l).map_or(111, |g| {
+                let top = if st.gpu_single != 0 || g.engines.len() < 2 { 96 } else if g.engines.len() < 4 { 100 } else { 200 };
+                top + 10 + if g.ded_total > 0 { 174 } else { 87 }
+            }),
         }
     }
 
     fn pane(&mut self, cx: &mut Cx, r: Rect, p: &Perf, st: &Settings, graph_only: bool) {
         let th = cx.th;
         self.zones.push((r, PHit::Pane));
-        let inf = info(p, &self.sel, st);
-        let ml = if graph_only { cx.d(10) } else { cx.d(17) };
-        let x = r.x + ml;
-        let w = (r.w - ml - cx.d(if graph_only { 10 } else { 24 })).max(cx.d(402));
-        // ---- measure the info block ----
-        let mut dyn_w = 0;
-        for row in &inf.dynamic {
-            let mut rw = 0;
-            for (k, (l, v, lg)) in row.iter().enumerate() {
-                rw += (cx.tx.width(l, font::UI).max(cx.tx.width(v, font::UI_DATA))).ceil() as i32 + if *lg > 0 { cx.d(8) } else { 0 } + if k > 0 { cx.d(20) } else { 0 };
+        let mut inf = info(p, &self.sel, st);
+        // The markup stacks a GPU's figures in two columns, everything else in rows.
+        let gpu = matches!(self.sel, Res::Gpu(_));
+        if gpu {
+            let mut left = vec![];
+            let mut right = vec![];
+            for row in inf.dynamic.drain(..) {
+                let mut row = row.into_iter();
+                left.extend(row.next().filter(|f| !f.0.is_empty()));
+                right.extend(row);
             }
-            dyn_w = dyn_w.max(rw);
+            inf.dynamic = vec![left, right];
         }
-        let dyn_h = inf.dynamic.len() as i32 * cx.d(45) + (inf.dynamic.len() as i32 - 1).max(0) * cx.d(8);
-        let stat_h = inf.stat.len() as i32 * cx.d(19);
-        let info_h = if graph_only { 0 } else { dyn_h.max(stat_h) };
-        let title_h = if graph_only { 0 } else { cx.d(40) };
-        let min_chart = match self.sel {
-            Res::Mem => 240,
-            Res::Disk(_) => 260,
-            Res::Gpu(_) => 400,
-            _ => 180,
+        let mut figs = vec![];
+        let (mut dyn_w, mut rows) = (0, 0);
+        for (i, line) in inf.dynamic.iter().enumerate() {
+            let mut at = if gpu { dyn_w } else { 0 };
+            let from = at;
+            for (k, (l, v, lg)) in line.iter().enumerate() {
+                let w = cx.tx.width(l, font::UI).max(cx.tx.width(v, font::UI_DATA)).ceil() as i32;
+                let lead = if *lg > 0 { cx.d(8) } else { 0 };
+                if gpu {
+                    at = from + if i > 0 { cx.d(20) } else { 0 };
+                } else if k > 0 {
+                    at += cx.d(20);
+                }
+                figs.push((at, if gpu { k } else { i } as i32, l, v, *lg));
+                at += lead + w;
+                dyn_w = dyn_w.max(at);
+                rows = rows.max(if gpu { k } else { i } as i32 + 1);
+            }
+        }
+        // Labels the markup keeps in the column even while they are hidden set its width too.
+        let hidden: &[&str] = match self.sel {
+            Res::Cpu => &["Host logical processors:"],
+            Res::Mem => &["Maximum memory:"],
+            Res::Net(_) => &["Connection type:", "Signal strength:"],
+            Res::Gpu(_) => &["Hardware reserved memory:"],
+            _ => &[],
         };
-        let pad = if graph_only { cx.d(16) } else { cx.d(10) + cx.d(20) + cx.d(15) };
-        let room = r.h - pad - title_h - info_h;
-        let ch = room.max(if graph_only { cx.d(40) } else { cx.d(min_chart) });
-        self.content_h = pad + title_h + info_h + ch;
+        let lw = inf.stat.iter().map(|s| s.0).chain(hidden.iter().copied()).map(|s| cx.tx.width(s, font::UI).ceil() as i32).max().unwrap_or(0) + cx.d(10);
+        let info_h = if graph_only { 0 } else { (rows * cx.d(51) - cx.d(8)).max(inf.stat.len() as i32 * cx.d(18)) };
+        // The real client area ends a pixel short of the window's right and bottom edges.
+        let edge = cx.d(1);
+        let fixed = cx.d(10 + 38 + 5 + 10 + 20) + edge + info_h;
+        let ch = (r.h - fixed).max(cx.d(self.chart_min(p, st)));
+        self.content_h = fixed + ch;
         self.scroll = self.scroll.min(self.content_h - r.h).max(0);
-        let mut y = r.y + if graph_only { cx.d(8) } else { cx.d(10) } - self.scroll;
-        let scroll_needed = self.content_h > r.h;
+        let bar = if self.content_h > r.h { cx.d(17) } else { 0 };
+        let x = r.x + cx.d(17);
+        // Below 402 the real one scrolls sideways; here the graphs just get narrower.
+        let w = (r.w - cx.d(17 + 24) - edge - bar).max(cx.d(160));
+        let mut y = r.y + cx.d(10) - self.scroll;
         cx.cv.with_clip(r, |cv| {
             let mut c = Cx { cv, tx: cx.tx, th, s: cx.s, icons: cx.icons, ipx: cx.ipx };
             let cx = &mut c;
-            if !graph_only {
-                let (asc, _) = cx.tx.metrics(font::UI_TITLE);
-                let base = y + asc.round() as i32;
-                let tw = cx.tx.width(&inf.title, font::UI_TITLE).ceil() as i32;
-                cx.tx.draw_at(cx.cv, Rect::new(x, y, w, cx.d(38)), base, &inf.title, font::UI_TITLE, th.text, Al::L);
-                cx.tx.draw_at(cx.cv, Rect::new(x + tw + cx.d(16), y, w - tw - cx.d(16), cx.d(38)), base, &inf.name, font::UI16, th.text, Al::R);
-                y += title_h;
+            let base = y + cx.d(31);
+            let tw = cx.tx.width(&inf.title, font::UI_TITLE).ceil() as i32 + cx.d(15);
+            cx.tx.draw_at(cx.cv, Rect::new(x, y, w, cx.d(38)), base, &inf.title, font::UI_TITLE, th.cell, Al::L);
+            cx.tx.draw_at(cx.cv, Rect::new(x + tw, y, w - tw, cx.d(38)), base, &inf.name, font::UI16, th.cell, Al::R);
+            y += cx.d(38 + 5);
+            let x = x + cx.d(2);
+            self.charts(cx, Rect::new(x, y, w - cx.d(2), ch), p, st);
+            if graph_only {
+                return;
             }
-            let cr = Rect::new(x + cx.d(2), y + cx.d(5), w - cx.d(2), ch - cx.d(5));
-            self.charts(cx, cr, p, st);
             y += ch + cx.d(10);
-            if !graph_only {
-                let mut dy = y;
-                for row in &inf.dynamic {
-                    let mut dx = x + cx.d(2);
-                    for (l, v, lg) in row {
-                        if *lg > 0 {
-                            let col = match self.sel { Res::Disk(_) => th.disk, Res::Net(_) => th.net, _ => th.cpu };
-                            let b = Rect::new(dx, dy + cx.d(6), cx.d(2).max(2), cx.d(32));
-                            if *lg == 2 {
-                                let seg = cx.d(4);
-                                let mut yy = b.y;
-                                while yy < b.b() {
-                                    cx.cv.fill(Rect::new(b.x, yy, b.w, seg.min(b.b() - yy)), col.line);
-                                    yy += seg * 2 - cx.d(1);
-                                }
-                            } else {
-                                cx.cv.fill(b, col.line);
-                            }
-                            dx += cx.d(8);
+            for (dx, row, l, v, lg) in figs {
+                let (mut dx, dy) = (x + dx, y + row * cx.d(51));
+                if lg > 0 {
+                    let col = match self.sel { Res::Disk(_) => th.disk, Res::Net(_) => th.net, _ => th.cpu };
+                    let b = Rect::new(dx, dy + cx.d(3), cx.d(2), cx.d(39));
+                    if lg == 1 {
+                        cx.cv.fill(b, col.line);
+                    } else {
+                        let n = cx.d(3);
+                        for k in (0..b.h).step_by(2 * n as usize) {
+                            cx.cv.fill(Rect::new(b.x, b.y + k, b.w, n.min(b.h - k)), col.line);
                         }
-                        let cw = cx.tx.width(l, font::UI).max(cx.tx.width(v, font::UI_DATA)).ceil() as i32;
-                        cx.tx.draw(cx.cv, Rect::new(dx, dy, cw + 2, cx.d(16)), l, font::UI, th.label, Al::L);
-                        cx.tx.draw(cx.cv, Rect::new(dx, dy + cx.d(16), cw + 2, cx.d(28)), v, font::UI_DATA, th.text, Al::L);
-                        dx += cw + cx.d(20);
                     }
-                    dy += cx.d(53);
+                    dx += cx.d(8);
                 }
-                let sx = x + cx.d(2) + dyn_w + cx.d(26);
-                let lw = inf.stat.iter().map(|s| cx.tx.width(s.0, font::UI).ceil() as i32).max().unwrap_or(0) + cx.d(10);
-                let mut sy = y;
-                for (l, v) in &inf.stat {
-                    cx.tx.draw(cx.cv, Rect::new(sx, sy, lw, cx.d(16)), l, font::UI, th.label, Al::L);
-                    cx.tx.draw(cx.cv, Rect::new(sx + lw, sy, (x + w - sx - lw).max(0), cx.d(16)), v, font::UI, th.text, Al::L);
-                    if *l == "Slots used:" && !p.mem.slot_info.is_empty() {
-                        let t: Vec<String> = p.mem.slot_info.iter().enumerate().map(|(i, s)| if s.0 == 0 { format!("Slot {}: empty", i + 1) } else { format!("Slot {}: {}, {} MT/s", i + 1, size(s.0), s.1) }).collect();
-                        self.tips.push((Rect::new(sx, sy, lw + cx.d(80), cx.d(16)), t.join("\n")));
-                    }
-                    sy += cx.d(19);
+                text(cx, Rect::new(dx, dy, r.r() - dx, cx.d(15)), l, font::UI, th.label, Al::L);
+                text(cx, Rect::new(dx, dy + cx.d(15), r.r() - dx, cx.d(28)), v, font::UI_DATA, th.cell, Al::L);
+            }
+            let sx = x + dyn_w + cx.d(12);
+            let mut sy = y;
+            for (l, v) in &inf.stat {
+                text(cx, Rect::new(sx, sy, lw, cx.d(15)), l, font::UI, th.label, Al::L);
+                text(cx, Rect::new(sx + lw, sy, r.r() - bar - sx - lw, cx.d(15)), v, font::UI, th.cell, Al::L);
+                if *l == "Slots used:" && !p.mem.slot_info.is_empty() {
+                    self.tips.push((Rect::new(sx, sy, lw + cx.d(80), cx.d(15)), slots_tip(&p.mem)));
                 }
+                sy += cx.d(18);
             }
         });
-        if scroll_needed {
-            let h = (r.h * r.h / self.content_h).max(cx.d(30));
-            let ty = r.y + (r.h - h) * self.scroll / (self.content_h - r.h).max(1);
-            let t = Rect::new(r.r() - cx.d(14), ty, cx.d(12), h);
-            self.zones.push((Rect::new(t.x, r.y, t.w, r.h), PHit::Bar));
-            bar_thumb(cx, t, false, self.hover == PHit::Bar);
+        if bar > 0 {
+            let track = Rect::new(r.r() - bar, r.y, bar, r.h);
+            let m = cx.d(4);
+            let h = (r.h * (r.h - 2 * m) / self.content_h).max(cx.d(30));
+            let ty = r.y + m + (r.h - 2 * m - h) * self.scroll / (self.content_h - r.h).max(1);
+            cx.cv.fill(track, th.scroll_track);
+            self.zones.push((track, PHit::Bar));
+            bar_thumb(cx, Rect::new(track.x, ty, track.w, h), false, self.hover == PHit::Bar);
         }
     }
 
     /// header row / chart / footer row
-    fn framed(&mut self, cx: &mut Cx, r: Rect, head: (&str, &str), foot: Option<(&str, &str)>, series: &[Series], max: f32, col: Chart, ticks: u32) {
-        let th = cx.th;
-        let hh = cx.d(18);
-        cx.tx.draw(cx.cv, Rect::new(r.x, r.y, r.w, cx.d(15)), head.0, font::UI_SMALL, th.label, Al::L);
-        cx.tx.draw(cx.cv, Rect::new(r.x, r.y, r.w, cx.d(15)), head.1, font::UI_SMALL, th.label, Al::R);
-        let fh = if foot.is_some() { cx.d(17) } else { 0 };
+    fn framed(&mut self, cx: &mut Cx, r: Rect, head: (&str, &str), foot: Option<(&str, &str)>, series: &[Series], max: f32, mark: Option<(i32, &str)>, col: Chart, ticks: u32) {
+        caption(cx, r, r.y, head);
+        let (hh, fh) = (cx.d(16), if foot.is_some() { cx.d(15) } else { 0 });
         let c = Rect::new(r.x, r.y + hh, r.w, r.h - hh - fh);
-        chart(cx, c, series, max, col, ticks, false);
+        graph(cx, c, series, max, mark, col, ticks, false);
         self.zones.push((c, PHit::Chart));
         if let Some(f) = foot {
-            let fr = Rect::new(r.x, r.b() - cx.d(15), r.w, cx.d(15));
-            cx.tx.draw(cx.cv, fr, f.0, font::UI_SMALL, th.label, Al::L);
-            cx.tx.draw(cx.cv, fr, f.1, font::UI_SMALL, th.label, Al::R);
+            caption(cx, r, c.b() + cx.d(2), f);
         }
+    }
+    /// Chart of two transfer rates on the system's ladder of scales.
+    fn rates(&mut self, cx: &mut Cx, r: Rect, name: &str, foot: (&str, &str), a: &Hist, b: &Hist, list: &[Scale], col: Chart, ticks: u32, st: &Settings) {
+        let i = self.level.iter().position(|l| l.0 == self.sel);
+        let k = scale(list, i.map(|i| (self.level[i].1, self.level[i].2)), a.max().max(b.max()), ticks, st);
+        match i {
+            Some(i) => self.level[i] = (self.sel, k, ticks),
+            None => self.level.push((self.sel, k, ticks)),
+        }
+        let (max, top, pct, s) = list[k];
+        self.framed(cx, r, (name, top), Some(foot), &[Series(a, false, true), Series(b, true, false)], max, (pct > 0).then_some((pct, s)), col, ticks);
     }
 
     fn charts(&mut self, cx: &mut Cx, r: Rect, p: &Perf, st: &Settings) {
         let th = cx.th;
-        let sp = span(st);
+        let foot = (span(st), "0");
         let t = p.ticks;
         match self.sel {
             Res::Cpu => {
                 let c = &p.cpu;
+                let k = st.kernel != 0;
                 if st.cpu_graph == 0 || c.per.is_empty() {
-                    let mut s = vec![Series(&c.hist, false, true)];
-                    if st.kernel != 0 {
-                        s.push(Series(&c.khist, false, true));
-                    }
-                    self.framed(cx, r, ("% Utilization", "100%"), Some((sp, "0")), &s, 100.0, th.cpu, t);
+                    let s = [Series(&c.hist, false, true), Series(&c.khist, true, true)];
+                    self.framed(cx, r, ("% Utilization", "100%"), Some(foot), &s[..1 + k as usize], 100.0, None, th.cpu, t);
                     return;
                 }
                 let over = ["% Utilization over 30 seconds", "% Utilization over 60 seconds", "% Utilization over 4 minutes", "% Utilization (Paused)"][st.speed.min(3) as usize];
                 let numa = st.cpu_graph == 2;
-                let cells: Vec<(Hist, Hist, String)> = if numa {
-                    let n = c.nodes.len().max(1);
-                    (0..n as u32)
+                let cells: Vec<(Hist, Hist)> = if numa {
+                    (0..c.nodes.len().max(1) as u32)
                         .map(|k| {
                             let m: Vec<usize> = (0..c.per.len()).filter(|&i| c.node_of.get(i).copied().unwrap_or(0) == k).collect();
-                            (avg(c, &m, false), avg(c, &m, true), format!("NUMA node {k}"))
+                            (avg(c, &m, false), avg(c, &m, true))
                         })
                         .collect()
                 } else {
-                    c.per.iter().enumerate().map(|(i, h)| (h.0.clone(), h.1.clone(), if c.nodes.len() > 1 { format!("CPU {i} (Node {})", c.node_of.get(i).unwrap_or(&0)) } else { format!("CPU {i}") })).collect()
+                    c.per.iter().map(|h| (h.0.clone(), h.1.clone())).collect()
                 };
-                cx.tx.draw(cx.cv, Rect::new(r.x, r.y, r.w, cx.d(15)), over, font::UI_SMALL, th.label, Al::L);
-                cx.tx.draw(cx.cv, Rect::new(r.x, r.y, r.w, cx.d(15)), "100%", font::UI_SMALL, th.label, Al::R);
-                let g = Rect::new(r.x, r.y + cx.d(18), r.w, r.h - cx.d(18));
                 let n = cells.len() as i32;
-                let heat = n > 64;
-                let cols = grid_cols(n, g.w as f32 / g.h.max(1) as f32);
-                let rows = (n + cols - 1) / cols;
-                let m = if heat { 0 } else { cx.d(2) };
-                for (i, (h, k, name)) in cells.iter().enumerate() {
-                    let (cxi, cy) = (i as i32 % cols, i as i32 / cols);
-                    let (x0, x1) = (g.x + g.w * cxi / cols, g.x + g.w * (cxi + 1) / cols);
-                    let (y0, y1) = (g.y + g.h * cy / rows, g.y + g.h * (cy + 1) / rows);
-                    let q = Rect::new(x0 + m, y0 + m, x1 - x0 - 2 * m, y1 - y0 - 2 * m);
-                    if heat {
-                        cx.cv.fill(q, th.cpu.fill.alpha(0.08 + 0.92 * h.last() / 100.0));
-                        cx.cv.frame(q, cx.d(1), th.grid);
-                        cx.tx.draw(cx.cv, q.inset(0, 0, cx.d(5), 0), &format!("{:.0}%", h.last()), font::UI, th.text, Al::R);
-                    } else {
-                        let mut s = vec![Series(h, false, true)];
-                        if st.kernel != 0 {
-                            s.push(Series(k, false, true));
-                        }
-                        chart(cx, q, &s, 100.0, th.cpu, t, false);
-                    }
-                    self.tips.push((q, format!("{name}\n{:.0}%", h.last())));
+                if !numa && cells.len() >= HEAT {
+                    caption(cx, r, r.y, ("Logical processors", ""));
+                    let b = Rect::new(r.x, r.y + cx.d(16), r.w, r.h - cx.d(16));
+                    heat(cx, b, &cells, k);
+                    self.zones.push((b, PHit::Chart));
+                    return;
+                }
+                caption(cx, r.inset(cx.d(2), 0, cx.d(2), 0), r.y, (over, "100%"));
+                let g = r.inset(0, cx.d(14), 0, cx.d(13));
+                let (rows, cols) = grid(n);
+                for (i, (h, kh)) in cells.iter().enumerate() {
+                    let q = cell(g, i as i32, rows, cols, cx.d(2));
+                    let s = [Series(h, false, true), Series(kh, true, true)];
+                    graph(cx, q, &s[..1 + k as usize], 100.0, None, th.cpu, t, false);
                 }
                 self.zones.push((g, PHit::Chart));
             }
             Res::Mem => {
                 let m = &p.mem;
-                let bar_h = cx.d(91);
-                let c = Rect::new(r.x, r.y, r.w, r.h - bar_h);
-                self.framed(cx, c, ("Memory usage", &format!("{} GB", gb(m.total))), Some((sp, "0")), &[Series(&m.hist, false, true)], m.total as f32, th.mem, t);
-                let y = c.b() + cx.d(6);
-                cx.tx.draw(cx.cv, Rect::new(r.x, y, r.w, cx.d(15)), "Memory composition", font::UI_SMALL, th.label, Al::L);
-                let b = Rect::new(r.x, y + cx.d(20), r.w, cx.d(52));
-                let tot = (m.in_use + m.modified + m.standby + m.free).max(1) as f64;
-                let mut x = b.x as f64;
+                let c = Rect::new(r.x, r.y, r.w, r.h - cx.d(90));
+                self.framed(cx, c, ("Memory usage", &size(m.total)), Some(foot), &[Series(&m.hist, false, true)], m.total as f32, None, th.mem, t);
+                caption(cx, r, c.b() + cx.d(6), ("Memory composition", ""));
+                let b = Rect::new(r.x, c.b() + cx.d(24), r.w, cx.d(52));
                 let l = cx.d(1).max(1);
+                let tot = (m.in_use + m.modified + m.standby + m.free).max(1) as f64;
                 let mb = |v: u64| commas(v >> 20);
                 let segs = [
-                    (m.in_use, 0.5, format!("In use ({} MB)\nMemory used by processes, drivers, or the operating system\n\nIn use compressed ({} MB)\nCompressed memory stores pages that would otherwise be written to disk", mb(m.in_use), mb(m.compressed))),
-                    (m.modified, 0.85, format!("Modified ({} MB)\nMemory whose contents must be written to disk before it can be used for another purpose", mb(m.modified))),
-                    (m.standby, 0.16, format!("Standby ({} MB)\nMemory that contains cached data and code that is not actively in use", mb(m.standby))),
-                    (m.free, 0.0, format!("Free ({} MB)\nMemory that is not currently in use, and that will be repurposed first when processes, drivers, or the operating system need more memory", mb(m.free))),
+                    (m.in_use, true, in_use_tip(m)),
+                    (m.modified, true, format!("Modified ({} MB)\nMemory whose contents must be written to disk before it can be used for another purpose", mb(m.modified))),
+                    (m.standby, false, format!("Standby ({} MB)\nMemory that contains cached data and code that is not actively in use", mb(m.standby))),
+                    (m.free, false, format!("Free ({} MB)\nMemory that is not currently in use, and that will be repurposed first when processes, drivers, or the operating system need more memory", mb(m.free))),
                 ];
-                for (v, a, tip) in segs {
-                    let nx = x + b.w as f64 * v as f64 / tot;
-                    let q = Rect::new(x as i32, b.y, (nx as i32 - x as i32).max(0), b.h);
-                    cx.cv.fill(q, th.mem.fill.alpha(a));
-                    if v > 0 {
-                        cx.cv.fill(Rect::new(q.r() - l, b.y, l, b.h), th.mem.line);
+                let inner = b.inset(l, l, l, l);
+                let mut sum = 0;
+                for (i, (v, tint, tip)) in segs.into_iter().enumerate() {
+                    let at = |v: u64| inner.x + (inner.w as f64 * v as f64 / tot) as i32;
+                    let q = Rect::new(at(sum), inner.y, at(sum + v) - at(sum), inner.h);
+                    sum += v;
+                    if q.w < 1 {
+                        continue;
+                    }
+                    if tint {
+                        cx.cv.fill(q, th.mem.fill.alpha(if th.dark { 0.4 } else { 77.0 / 255.0 }));
+                    }
+                    if i > 0 {
+                        cx.cv.fill(Rect::new(q.x, q.y, l, q.h), th.mem.line);
                     }
                     self.tips.push((q, tip));
-                    x = nx;
                 }
                 cx.cv.frame(b, l, th.mem.line);
             }
             Res::Disk(i) => {
                 let Some(d) = p.disks.iter().find(|d| d.index == i) else { return };
-                let h2 = cx.d(67 + 35 + 6);
-                let c = Rect::new(r.x, r.y, r.w, r.h - h2);
-                self.framed(cx, c, ("Active time", "100%"), Some((sp, "0")), &[Series(&d.h_active, false, true)], 100.0, th.disk, t);
-                let (m, l) = disk_scale(d.h_read.max().max(d.h_write.max()));
-                let c2 = Rect::new(r.x, c.b() + cx.d(6), r.w, h2 - cx.d(6));
-                self.framed(cx, c2, ("Disk transfer rate", &l), Some((sp, "0")), &[Series(&d.h_read, false, true), Series(&d.h_write, true, false)], m, th.disk, t);
+                let h = cx.d(16 + 67 + 15);
+                let c = Rect::new(r.x, r.y, r.w, r.h - h - cx.d(6));
+                self.framed(cx, c, ("Active time", "100%"), Some(foot), &[Series(&d.h_active, false, true)], 100.0, None, th.disk, t);
+                self.rates(cx, Rect::new(r.x, r.b() - h, r.w, h), "Disk transfer rate", foot, &d.h_read, &d.h_write, &DISK, th.disk, t, st);
             }
             Res::Net(l) => {
                 let Some(n) = p.nets.iter().find(|n| n.luid == l) else { return };
-                let (m, lb) = net_scale(n.h_send.max().max(n.h_recv.max()));
-                self.framed(cx, r, ("Throughput", &lb), Some((sp, "0")), &[Series(&n.h_recv, false, true), Series(&n.h_send, true, false)], m, th.net, t);
+                self.rates(cx, r, "Throughput", foot, &n.h_recv, &n.h_send, &NET, th.net, t, st);
             }
             Res::Gpu(l) => {
                 let Some(g) = p.gpus.iter().find(|g| g.luid == l) else { return };
                 self.pick_engines(g);
                 let memn = if g.ded_total > 0 { 2 } else { 1 };
-                let mh = cx.d(67 + 18 + 6);
+                let two = cx.d(2);
+                let mh = cx.d(2 + 16 + 67 + 2);
                 let top = Rect::new(r.x, r.y, r.w, r.h - memn * mh - cx.d(10));
-                let n = if st.gpu_single != 0 { 1 } else { g.engines.len().clamp(1, 4) };
-                let (cols, rows) = if n == 1 { (1, 1) } else { (2, (n as i32 + 1) / 2) };
-                for k in 0..n {
-                    let (a, b) = (k as i32 % cols, k as i32 / cols);
-                    let q = Rect::new(top.x + top.w * a / cols, top.y + top.h * b / rows, top.w / cols, top.h / rows).inset(cx.d(2), cx.d(2), cx.d(2), cx.d(2));
+                let single = st.gpu_single != 0;
+                let (rows, cols) = if single || g.engines.len() < 2 { (1, 1) } else if g.engines.len() < 4 { (1, 2) } else { (2, 2) };
+                for k in 0..(rows * cols) as usize {
+                    let q = cell(top, k as i32, rows, cols, if single { 0 } else { two });
                     let Some(e) = g.engines.get(self.engines[k]) else { continue };
-                    let tr = Rect::new(q.x, q.y, q.w, cx.d(18));
-                    let hot = self.hover == PHit::Engine(k);
-                    let ew = cx.tx.width(&e.name, font::UI).ceil() as i32 + cx.d(20);
-                    if hot {
-                        cx.cv.round(Rect::new(q.x - cx.d(2), q.y - cx.d(1), ew + cx.d(4), cx.d(18)), 3.0 * cx.s, th.hover);
-                    }
-                    cx.tx.draw(cx.cv, Rect::new(q.x, q.y, cx.d(12), cx.d(16)), "\u{E70D}", font::I8, th.dim, Al::C);
-                    cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(16), q.y, q.w, cx.d(16)), &e.name, font::UI, th.dim, Al::L);
-                    cx.tx.draw(cx.cv, tr, &format!("{:.0}%", e.util), font::UI, th.dim, Al::R);
-                    let c = Rect::new(q.x, q.y + cx.d(18), q.w, q.h - cx.d(18));
-                    chart(cx, c, &[Series(&e.hist, false, true)], 100.0, th.gpu, t, false);
+                    let ew = cx.d(13) + cx.tx.width(&e.name, font::UI_SMALL).ceil() as i32;
+                    caption(cx, q.inset(cx.d(13), 0, 0, 0), q.y, (&e.name, &format!("{:.0}%", e.util)));
+                    chevron(cx, q.x + cx.d(3), q.y + cx.d(5));
+                    let c = q.inset(two, cx.d(16) + two, two, two);
+                    graph(cx, c, &[Series(&e.hist, false, true)], 100.0, None, th.gpu, t, false);
                     self.zones.push((c, PHit::Chart));
-                    self.zones.push((Rect::new(q.x, q.y, ew, cx.d(18)), PHit::Engine(k)));
+                    self.zones.push((Rect::new(q.x, q.y, ew, cx.d(16)), PHit::Engine(k)));
                 }
                 let mut y = top.b() + cx.d(5);
-                let mut mem = |s: &mut Self, cx: &mut Cx, name: &str, h: &Hist, tot: u64| {
-                    let q = Rect::new(r.x, y, r.w, mh).inset(cx.d(2), cx.d(2), cx.d(2), cx.d(4));
-                    s.framed(cx, q, (name, &format!("{} GB", gb(tot))), None, &[Series(h, false, true)], tot.max(1) as f32, th.gpu, t);
+                let mut mem = |s: &mut Self, name: &str, h: &Hist, tot: u64| {
+                    let q = Rect::new(r.x, y, r.w, mh).inset(two, two, two, two);
+                    s.framed(cx, q, (name, &size(tot)), None, &[Series(h, false, true)], tot.max(1) as f32, None, th.gpu, t);
                     y += mh;
                 };
                 let (a, b) = if g.npu { ("Dedicated memory usage", "Shared memory usage") } else { ("Dedicated GPU memory usage", "Shared GPU memory usage") };
                 if memn == 2 {
-                    mem(self, cx, a, &g.h_ded, g.ded_total);
+                    mem(self, a, &g.h_ded, g.ded_total);
                 }
-                mem(self, cx, b, &g.h_shared, g.shared_total);
+                mem(self, b, &g.h_shared, g.shared_total);
             }
         }
     }
@@ -678,20 +827,91 @@ fn avg(c: &Cpu, m: &[usize], k: bool) -> Hist {
     }
     h
 }
-fn grid_cols(n: i32, aspect: f32) -> i32 {
-    let mut best = (f32::MAX, 1);
-    for c in 1..=n {
-        let r = (n + c - 1) / c;
-        let a = aspect * r as f32 / c as f32;
-        let waste = (c * r - n) as f32 / n as f32;
-        let score = (a / 1.3).ln().abs() + waste * 6.0;
-        if score < best.0 {
-            best = (score, c);
+/// From this many logical processors on the graphs become a heat map.
+const HEAT: usize = 64;
+
+/// Single line, top aligned with the font's integer GDI ascent.
+fn text(cx: &mut Cx, r: Rect, s: &str, f: Font, c: Color, al: Al) {
+    let asc = match f.px as i32 { 20 => 23, v => v };
+    cx.tx.draw_at(cx.cv, r, r.y + cx.d(asc), s, f, c, al);
+}
+/// The small texts over the left and right end of a chart, or under them.
+fn caption(cx: &mut Cx, r: Rect, y: i32, (a, b): (&str, &str)) {
+    let c = cx.th.label;
+    let w = if b.is_empty() { 0 } else { cx.tx.width(b, font::UI_SMALL).ceil() as i32 };
+    text(cx, Rect::new(r.x, y, r.w - w, cx.d(13)), a, font::UI_SMALL, c, Al::L);
+    text(cx, Rect::new(r.x, y, r.w, cx.d(13)), b, font::UI_SMALL, c, Al::R);
+}
+fn cell(r: Rect, i: i32, rows: i32, cols: i32, pad: i32) -> Rect {
+    let (a, b) = (i % cols, i / cols);
+    let (x, y) = (r.w * a / cols, r.h * b / rows);
+    Rect::new(r.x + x, r.y + y, r.w * (a + 1) / cols - x, r.h * (b + 1) / rows - y).inset(pad, pad, pad, pad)
+}
+/// The drop-down arrow of the ItemsView::Header theme class.
+fn chevron(cx: &mut Cx, x: i32, y: i32) {
+    const A: [[u8; 7]; 4] = [[42, 16, 0, 0, 0, 16, 42], [0, 47, 16, 0, 16, 47, 0], [0, 0, 47, 26, 47, 0, 0], [0, 0, 0, 32, 0, 0, 0]];
+    let c = Color::rgb(if cx.th.dark { 0xffffff } else { 0 });
+    let k = cx.d(1).max(1);
+    for (j, r) in A.iter().enumerate() {
+        for (i, a) in r.iter().enumerate() {
+            cx.cv.fill(Rect::new(x + i as i32 * k, y + j as i32 * k, k, k), c.alpha(*a as f32 / 100.0));
         }
     }
-    best.1
+}
+/// One block per logical processor, shaded by utilization in steps of 20%.
+fn heat(cx: &mut Cx, r: Rect, cells: &[(Hist, Hist)], kernel: bool) {
+    let th = cx.th;
+    let l = cx.d(1).max(1);
+    cx.cv.frame(r, l, th.cpu.line);
+    let r = r.inset(l, l, l, l);
+    let cols = (r.w / cx.d(if kernel { 75 } else { 40 })).max(1);
+    let (h, pad) = (cx.d(18), cx.d(5));
+    let tx = &mut *cx.tx;
+    cx.cv.with_clip(r, |cv| {
+        for (i, (a, k)) in cells.iter().enumerate() {
+            let (x, y) = (i as i32 % cols, r.y + i as i32 / cols * h);
+            let q = Rect::new(r.x + r.w * x / cols, y, r.w * (x + 1) / cols - r.w * x / cols, h);
+            let v = a.last().round() as i32;
+            let step = [1, 21, 41, 61, 81].iter().filter(|s| v >= **s).count();
+            if step > 0 {
+                // The list's levels are for cells painted twice; these are painted once.
+                let c = th.heat[step - 1];
+                cv.fill(q, Color::rgb(c.0 & 0xffffff).alpha(1.0 - (1.0 - c.a() as f32 / 255.0).sqrt()));
+            }
+            cv.fill(Rect::new(q.r() - l, q.y, l, q.h), th.grid);
+            cv.fill(Rect::new(q.x, q.b() - l, q.w, l), th.grid);
+            let s = if kernel { format!("{v}% ({:.0}%)", k.last()) } else { format!("{v}%") };
+            tx.draw(cv, q.inset(0, 0, pad, l), &s, font::UI_SMALL, th.cell, Al::R);
+        }
+    });
 }
 
+/// Rows and columns of the per-processor graphs: near square, wider than tall.
+fn grid(n: i32) -> (i32, i32) {
+    match n {
+        32 => return (4, 8),
+        40 => return (5, 8),
+        60 => return (6, 10),
+        _ => {}
+    }
+    let mut a = ((n as f32).sqrt() as i32).max(1);
+    let mut b = n / a;
+    if n % a != 0 {
+        if (a + 1) * b < (b + 1) * a { a += 1 } else { b += 1 }
+    }
+    (a.min(b), a.max(b))
+}
+/// The scale moves one step per update at normal speed and jumps at the others.
+fn scale(list: &[Scale], old: Option<(usize, u32)>, m: f32, ticks: u32, st: &Settings) -> usize {
+    let want = list.iter().position(|s| m <= s.0).unwrap_or(list.len() - 1);
+    match old {
+        Some((v, t)) if st.speed == 1 || st.speed == 3 => {
+            let n = ticks.wrapping_sub(t).min(20) as usize;
+            if want > v { (v + n).min(want) } else { v.saturating_sub(n).max(want) }
+        }
+        _ => want,
+    }
+}
 fn side_text(p: &Perf, r: &Res) -> (String, Vec<String>) {
     match r {
         Res::Cpu => ("CPU".into(), vec![format!("{:.0}% {:.2} GHz", p.cpu.util, p.cpu.ghz)]),

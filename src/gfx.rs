@@ -8,8 +8,9 @@
 
 use std::collections::HashMap;
 use windows::core::{Interface, PCWSTR};
-use windows::Win32::Foundation::RECT;
+use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::DirectWrite::*;
+use windows::Win32::Graphics::Gdi::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct Rect {
@@ -325,8 +326,8 @@ pub mod font {
     /// Sizes come from the TASKMANAGER theme class: parts 17/18, 16, 14, 19, 25/44.
     pub const UI: Font = dui(12.0);
     pub const UI16: Font = dui(16.0);
-    pub const UI_TITLE: Font = dui(29.0);
-    pub const UI_DATA: Font = dui(21.0);
+    pub const UI_TITLE: Font = dui(28.0);
+    pub const UI_DATA: Font = dui(20.0);
     pub const UI_SMALL: Font = dui(11.0);
     pub const X12: Font = xaml(Face::VarSmall, 12.0);
     pub const X14: Font = xaml(Face::Var, 14.0);
@@ -584,7 +585,59 @@ impl Text {
         self.glyphs.insert(key, v);
         v
     }
+    /// From 20 px on GDI also smooths vertically, which none of DirectWrite's modes
+    /// reproduce, so GDI draws those glyphs itself.
+    unsafe fn raster_gdi(&mut self, g: u16, em: i32) -> Option<Glyph> {
+        let (w, h, ox, base) = (em * 3, em * 2, em, em * 3 / 2);
+        let mut px = vec![0u32; (w * h) as usize];
+        unsafe {
+            let dc = CreateCompatibleDC(None);
+            let bi = BITMAPINFO { bmiHeader: BITMAPINFOHEADER { biSize: 40, biWidth: w, biHeight: -h, biPlanes: 1, biBitCount: 32, ..Default::default() }, ..Default::default() };
+            let mut bits = std::ptr::null_mut();
+            let bm = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0);
+            let f = CreateFontW(-em, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, windows::core::w!("Segoe UI"));
+            if let Ok(bm) = bm {
+                let old = (SelectObject(dc, bm.into()), SelectObject(dc, f.into()));
+                SetBkMode(dc, TRANSPARENT);
+                SetTextColor(dc, COLORREF(0xffffff));
+                SetTextAlign(dc, TA_BASELINE);
+                let _ = ExtTextOutW(dc, ox, base, ETO_GLYPH_INDEX, None, PCWSTR(&g), 1, None);
+                let _ = GdiFlush();
+                std::ptr::copy_nonoverlapping(bits as *const u32, px.as_mut_ptr(), px.len());
+                SelectObject(dc, old.1);
+                SelectObject(dc, old.0);
+                let _ = DeleteObject(bm.into());
+            }
+            let _ = DeleteObject(f.into());
+            let _ = DeleteDC(dc);
+        }
+        let hit = |i: usize| px[i] & 0xff_ffff != 0;
+        let xs = |i: usize| (i as i32 % w, i as i32 / w);
+        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+        for (x, y) in (0..px.len()).filter(|i| hit(*i)).map(xs) {
+            (x0, y0, x1, y1) = (x0.min(x), y0.min(y), x1.max(x + 1), y1.max(y + 1));
+        }
+        if x0 >= x1 {
+            return None;
+        }
+        // Undo GDI's gamma for white text; `blit` applies the one for the final colour.
+        let lut = build_lut(Color::rgb(0xffffff), true);
+        let raw = |k: usize, v: u32| (0..256usize).min_by_key(|i| (lut[k][*i] as i32 - v as i32).abs()).unwrap() as u8;
+        let off = self.bits.len() as u32;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let c = Color(px[(y * w + x) as usize]);
+                self.bits.extend([raw(0, c.r()), raw(1, c.g()), raw(2, c.b())]);
+            }
+        }
+        Some(Glyph { off, x: (x0 - ox) as i16, y: (y0 - base) as i16, w: (x1 - x0) as u16, h: (y1 - y0) as u16 })
+    }
     unsafe fn raster(&mut self, fi: usize, g: u16, em: f32, sub: u32, ct: bool) -> windows::core::Result<Glyph> {
+        if ct && em >= 20.0 && fi == Face::Ui as usize {
+            if let Some(v) = unsafe { self.raster_gdi(g, em.round() as i32) } {
+                return Ok(v);
+            }
+        }
         let adv = 0f32;
         let off = DWRITE_GLYPH_OFFSET::default();
         let run = DWRITE_GLYPH_RUN {
