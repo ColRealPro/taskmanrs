@@ -229,7 +229,9 @@ pub fn run(mut st: Settings, o: Opts) {
         eng.attach(h);
         // The first snapshot is normally ready by now, so the first frame has rows.
         let t0 = std::time::Instant::now();
-        while t0.elapsed().as_millis() < 60 && !eng.ready() {
+        // Known names take a few milliseconds more and would otherwise change under the eye.
+        let wait = |ms| t0.elapsed().as_millis() < ms;
+        while wait(60) && !eng.ready() || wait(25) && !eng.named.load(std::sync::atomic::Ordering::Relaxed) {
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
         crate::mark("first snapshot");

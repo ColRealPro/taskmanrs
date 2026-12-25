@@ -608,7 +608,8 @@ impl Text {
         }
         // Undo GDI's gamma for white text; `blit` applies the one for the final colour.
         let lut = build_lut(Color::rgb(0xffffff), true);
-        let raw = |k: usize, v: u32| (0..256usize).min_by_key(|i| (lut[k][*i] as i32 - v as i32).abs()).unwrap() as u8;
+        let inv: [Vec<u8>; 3] = std::array::from_fn(|k| (0..256i32).map(|v| (0..256usize).min_by_key(|i| (lut[k][*i] as i32 - v).abs()).unwrap() as u8).collect());
+        let raw = |k: usize, v: u32| inv[k][v as usize];
         let off = self.bits.len() as u32;
         for y in y0..y1 {
             for x in x0..x1 {

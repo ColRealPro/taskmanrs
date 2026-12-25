@@ -1,5 +1,8 @@
 //! Startup apps: Run keys, Startup folders and packaged startup tasks.
+use super::cache::{Entry, Files};
+use super::icons::Pix;
 use super::util::*;
+use crate::engine::spread;
 use std::collections::HashMap;
 use windows::Win32::System::Registry::*;
 
@@ -65,16 +68,16 @@ fn approved(machine: bool, sub: &str, name: &str) -> (bool, i64) {
     }
 }
 
-pub fn list() -> Vec<Item> {
+/// The entries, `icon` counting the pictures that come with them from 1.
+pub fn list(px: i32) -> (Vec<Item>, Vec<Pix>) {
     let mut out: Vec<Item> = Vec::new();
     let costs = costs();
     let add = |name: String, cmd: String, path: String, machine: bool, sub: &'static str, val: String, kind: &'static str, out: &mut Vec<Item>| {
         let (enabled, t) = approved(machine, sub, &val);
-        let fi = super::procs::file_info(&path);
         let file = path.rsplit('\\').next().unwrap_or("").to_string();
         out.push(Item {
-            name: if fi.desc.is_empty() { name } else { fi.desc },
-            publisher: fi.company,
+            name,
+            publisher: String::new(),
             cost: costs.get(&file.to_ascii_lowercase()).copied(),
             path,
             command: cmd,
@@ -111,12 +114,14 @@ pub fn list() -> Vec<Item> {
         }
     }
     if let Some(k) = Key::open(HKEY_CURRENT_USER, TASKS) {
-        for pfn in k.subkeys() {
-            let Some(pk) = Key::open(k.0, &pfn) else { continue };
+        let packs = k.subkeys();
+        out.extend(spread(&packs, |pfn| {
+            let mut out = Vec::new();
+            let Some(pk) = Key::open(HKEY_CURRENT_USER, &format!("{TASKS}\\{pfn}")) else { return out };
             for t in pk.subkeys() {
                 let Some(tk) = Key::open(pk.0, &t) else { continue };
                 let Some(st) = tk.u32("State") else { continue };
-                let Some(app) = super::packages::by_family(&pfn) else { continue };
+                let Some(app) = super::packages::by_family(pfn) else { continue };
                 let Some(task) = app.startup_task(&t) else { continue };
                 let enabled = st == 2 || st == 4;
                 let file = task.1.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
@@ -133,9 +138,27 @@ pub fn list() -> Vec<Item> {
                     cost: costs.get(&file).copied(),
                 });
             }
+            out
+        }).into_iter().flatten());
+    }
+    let paths: Vec<String> = out.iter().map(|i| i.path.clone()).collect();
+    let mut files = Files::open("startup.bin", px);
+    let got = files.fetch(&paths, |p| Entry { info: super::procs::file_info(p), icon: super::icons::from_file(p, 0, px), ..Default::default() });
+    files.save(|p| paths.iter().any(|q| q == p));
+    let mut pics = Vec::new();
+    for (i, e) in out.iter_mut().zip(got) {
+        if !matches!(i.src, Source::Task(_)) {
+            if !e.info.desc.is_empty() {
+                i.name = e.info.desc;
+            }
+            i.publisher = e.info.company;
+        }
+        if let Some(p) = e.icon {
+            pics.push(p);
+            i.icon = pics.len() as u32;
         }
     }
-    out
+    (out, pics)
 }
 
 pub fn set_enabled(i: &Item, on: bool) -> Result<(), u32> {

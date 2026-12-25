@@ -2,10 +2,12 @@
 //!
 //! A month of SRUM is ~80k records and srumapi keeps hundreds of megabytes alive
 //! while decoding them, so the query runs in a short-lived copy of this program
-//! that streams per-app totals back, newest days first.
+//! that sends per-app totals back.
+//! Daily totals are kept, so that later only the time since has to be read.
 use crate::app::App;
-use crate::engine::Engine;
+use crate::engine::{spread, Engine};
 use crate::list::Cell;
+use crate::sys::cache::{self, Entry, Files};
 use crate::sys::packages::{self, Package};
 use crate::sys::util::*;
 use crate::sys::{icons, procs};
@@ -89,46 +91,42 @@ pub fn load(gen: u32, reset: i64, e: &Arc<Engine>, px: i32) {
     let Ok(mut ch) = std::process::Command::new(exe).args(["--history", &reset.to_string()]).stdout(std::process::Stdio::piped()).creation_flags(0x0800_0000 | 0x4000).spawn() else { return };
     let Some(out) = ch.stdout.take() else { return };
     let devs = procs::dos_devices();
-    let mut items: HashMap<String, HistItem> = HashMap::new();
-    // raw SRUM name -> item id
-    let mut names: HashMap<String, String> = HashMap::new();
-    let mut last = std::time::Instant::now();
-    let mut lines = BufReader::new(out).lines().map_while(Result::ok);
-    loop {
-        let l = lines.next();
-        let end = l.is_none();
-        if let Some(l) = &l {
-            let f: Vec<&str> = l.split('\t').collect();
-            if f.len() == 7 {
-                let id = match names.get(f[1]) {
-                    Some(i) => i.clone(),
-                    None => {
-                        let it = resolve(f[0] == "2", f[1], &devs, e, px);
-                        let id = it.id.clone();
-                        items.entry(id.clone()).or_insert(it);
-                        names.insert(f[1].into(), id.clone());
-                        id
-                    }
-                };
-                if let Some(it) = items.get_mut(&id) {
-                    for k in 0..5 {
-                        it.v[k] += f[k + 2].parse::<u64>().unwrap_or(0);
-                    }
-                }
-            }
+    let mut files = Files::open("history.bin", px);
+    // raw SRUM name -> the app without its numbers
+    let mut known: HashMap<(bool, String), HistItem> = HashMap::new();
+    let mut sums: HashMap<(bool, String), [u64; 5]> = HashMap::new();
+    // The helper sends full sets of totals, each a better one than the last.
+    for l in BufReader::new(out).lines().map_while(Result::ok) {
+        let f: Vec<&str> = l.split('\t').collect();
+        if f.len() == 7 {
+            let v = sums.entry((f[0] == "2", f[1].to_string())).or_default();
+            (0..5).for_each(|k| v[k] += f[k + 2].parse::<u64>().unwrap_or(0));
+            continue;
         }
-        if end || last.elapsed().as_millis() > 700 {
-            last = std::time::Instant::now();
-            let v: Vec<HistItem> = items.values().cloned().collect();
-            e.post_ui(move |a: &mut App| a.history(gen, v, end));
+        let new: Vec<_> = sums.keys().filter(|k| !known.contains_key(k)).cloned().collect();
+        let paths: Vec<String> = new.iter().map(|k| if k.0 { String::new() } else { dos_path(&k.1, &devs) }).collect();
+        let got = files.fetch(&paths, |p| if p.contains('\\') && std::path::Path::new(p).exists() { Entry { info: procs::file_info(p), icon: icons::from_file(p, 0, px), ..Default::default() } } else { Entry::default() });
+        let todo: Vec<_> = new.iter().zip(paths).zip(got).collect();
+        let items = spread(&todo, |((k, p), f)| resolve(k.0, &k.1, p, f, e, px));
+        known.extend(new.iter().cloned().zip(items));
+        let mut items: HashMap<&str, HistItem> = HashMap::new();
+        for (k, v) in &sums {
+            let it = items.entry(&known[k].id).or_insert_with(|| known[k].clone());
+            (0..5).for_each(|k| it.v[k] += v[k]);
         }
-        if end {
-            break;
-        }
+        let (v, end): (Vec<HistItem>, bool) = (items.into_values().collect(), l == "end");
+        e.post_ui(move |a: &mut App| a.history(gen, v, end));
+        sums.clear();
     }
+    files.save(|p| known.values().any(|i| i.path == p));
     let _ = ch.wait();
 }
-fn resolve(packaged: bool, raw: &str, devs: &[(String, String)], e: &Engine, px: i32) -> HistItem {
+/// \Device\HarddiskVolume3\... with its drive letter.
+fn dos_path(raw: &str, devs: &[(String, String)]) -> String {
+    let low = raw.to_lowercase();
+    devs.iter().find(|(d, _)| low.starts_with(&format!("{}\\", d.to_lowercase()))).map_or(raw.to_string(), |(d, l)| format!("{l}{}", &raw[d.len()..]))
+}
+fn resolve(packaged: bool, raw: &str, path: &str, file: &Entry, e: &Engine, px: i32) -> HistItem {
     let gone = || HistItem { id: "?".into(), name: "Uninstalled processes".into(), ..Default::default() };
     if packaged {
         let p: Vec<&str> = raw.split('_').collect();
@@ -142,17 +140,16 @@ fn resolve(packaged: bool, raw: &str, devs: &[(String, String)], e: &Engine, px:
     if low == "system" {
         return HistItem { id: low, name: "System".into(), ..Default::default() };
     }
-    let path = devs.iter().find(|(d, _)| low.starts_with(&format!("{}\\", d.to_lowercase()))).map_or(raw.to_string(), |(d, l)| format!("{l}{}", &raw[d.len()..]));
     if !path.contains('\\') {
         return HistItem { id: low, name: raw.into(), ..Default::default() };
     }
-    if !std::path::Path::new(&path).exists() {
+    // Only files that are there have a stamp.
+    if file.stamp == 0 {
         return gone();
     }
-    let d = procs::file_info(&path).desc;
-    let icon = icons::from_file(&path, 0, px).map_or(0, |i| e.add_icon(i));
-    let name = if d.is_empty() { path.rsplit('\\').next().unwrap_or("").to_string() } else { d };
-    HistItem { id: path.to_lowercase(), name, icon, path, ..Default::default() }
+    let icon = file.icon.clone().map_or(0, |i| e.add_icon(i));
+    let name = if file.info.desc.is_empty() { path.rsplit('\\').next().unwrap_or("").to_string() } else { file.info.desc.clone() };
+    HistItem { id: path.to_lowercase(), name, icon, path: path.into(), ..Default::default() }
 }
 
 // ---- helper process ----------------------------------------------------------
@@ -197,63 +194,172 @@ pub fn helper(reset: i64) {
     };
     let hz = Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, "HARDWARE\\DESCRIPTION\\System\\CentralProcessor\\0").and_then(|k| k.u32("~MHz")).unwrap_or(3000).max(1) as u64;
     let (end, start) = (now(), since(reset));
-    let ths: Vec<_> = [1u32, 0, 2]
-        .into_iter()
-        .map(|prov| {
-            std::thread::spawn(move || {
+    let days = start / DAY;
+    // Every query costs the service a second whatever its length, one after the
+    // other, so past days are kept and only the time since is asked for.
+    let mut old = Past::read(reset);
+    old.sums.retain(|k, _| k.0 >= days);
+    if old.have != 0 {
+        send(&old.sums, "part");
+    }
+    // Usage is written down hourly.
+    let last = (old.until - DAY / 12) / DAY;
+    let all = std::sync::Mutex::new((old.sums, 0u32));
+    std::thread::scope(|t| {
+        for prov in [1u32, 0, 2] {
+            let (all, have) = (&all, old.have);
+            t.spawn(move || {
                 unsafe {
                     let _ = windows::Win32::System::Com::CoInitializeEx(None, windows::Win32::System::Com::COINIT_MULTITHREADED);
                 }
-                let mut hi = end;
-                let mut step = DAY;
-                while hi > start {
-                    let lo = (hi - step).max(start);
+                let ask = |from: i64| {
                     let mut set = std::ptr::null_mut();
-                    let r = unsafe { q(prov, &systime(lo), &systime(hi), 1, &mut set) };
-                    let mut sum: HashMap<(u32, String), [u64; 5]> = HashMap::new();
-                    if r == 0 && !set.is_null() {
-                        // SAFETY: layout recovered from srumapi; counts come from the API.
-                        let recs = unsafe { if (*set).p.is_null() { &[] } else { std::slice::from_raw_parts((*set).p, (*set).n as usize) } };
-                        for r in recs {
-                            if r.name.is_null() || r.vals.is_null() || r.kind > 2 {
-                                continue;
-                            }
-                            let name = unsafe { PCWSTR(r.name).to_string().unwrap_or_default() };
-                            let vals = unsafe { std::slice::from_raw_parts(r.vals, r.n as usize) };
-                            let g = |id: u32| vals.iter().find(|v| v.id == id && v.ty < 2).map_or(0, |v| if v.ty == 0 { v.v as u32 as u64 } else { v.v });
-                            let s = sum.entry((r.kind, name)).or_default();
-                            match prov {
-                                1 => s[0] += (g(0) + g(1)) / hz * 10,
-                                0 => {
-                                    s[1] += g(3);
-                                    s[2] += g(4);
-                                    if g(2) != 0 {
-                                        s[3] += g(3) + g(4);
-                                    }
+                    let r = unsafe { q(prov, &systime(from), &systime(end), 1, &mut set) };
+                    (r == 0 && !set.is_null()).then_some(set)
+                };
+                let cols = match prov { 1 => 0..1, 0 => 1..4, _ => 4..5 };
+                let from = if have >> prov & 1 == 1 { start.max(last * DAY) } else { start };
+                let whole = from;
+                // The very first time, the last day alone gives something to look at.
+                let steps = if have == 0 && prov == 1 && end - DAY > whole { vec![end - DAY, whole] } else { vec![whole] };
+                for from in steps {
+                    let Some(set) = ask(from) else { return };
+                    let mut new: Sums = HashMap::new();
+                    // SAFETY: layout recovered from srumapi; counts come from the API.
+                    let recs = unsafe { if (*set).p.is_null() { &[] } else { std::slice::from_raw_parts((*set).p, (*set).n as usize) } };
+                    for r in recs {
+                        if r.name.is_null() || r.vals.is_null() || r.kind > 2 {
+                            continue;
+                        }
+                        let name = unsafe { PCWSTR(r.name).to_string().unwrap_or_default() }.replace(['\t', '\n', '\r'], " ");
+                        let vals = unsafe { std::slice::from_raw_parts(r.vals, r.n as usize) };
+                        let g = |id: u32| vals.iter().find(|v| v.id == id && v.ty < 2).map_or(0, |v| if v.ty == 0 { v.v as u32 as u64 } else { v.v });
+                        // Around midnight a record may carry the next day's date.
+                        let s = new.entry((filetime(&r.time).clamp(from, end) / DAY, r.kind, name)).or_default();
+                        match prov {
+                            1 => s[0] += (g(0) + g(1)) / hz * 10,
+                            0 => {
+                                s[1] += g(3);
+                                s[2] += g(4);
+                                if g(2) != 0 {
+                                    s[3] += g(3) + g(4);
                                 }
-                                _ => s[4] += g(1),
                             }
-                        }
-                        unsafe { fr(set) };
-                    }
-                    let mut o = String::new();
-                    for ((k, n), v) in sum {
-                        if v.iter().any(|x| *x != 0) {
-                            o += &format!("{k}\t{}\t{}\t{}\t{}\t{}\t{}\n", n.replace(['\t', '\n'], " "), v[0], v[1], v[2], v[3], v[4]);
+                            _ => s[4] += g(1),
                         }
                     }
-                    let mut so = std::io::stdout().lock();
-                    // The window went away: stop working.
-                    if so.write_all(o.as_bytes()).and_then(|_| so.flush()).is_err() {
-                        std::process::exit(0);
+                    unsafe { fr(set) };
+                    let mut a = all.lock().unwrap();
+                    for (_, v) in a.0.iter_mut().filter(|x| x.0 .0 >= from / DAY) {
+                        v[cols.clone()].fill(0);
                     }
-                    hi = lo;
-                    step = 6 * DAY;
+                    for (k, v) in new {
+                        let s = a.0.entry(k).or_default();
+                        cols.clone().for_each(|c| s[c] = v[c]);
+                    }
+                    if from == whole {
+                        a.1 |= 1 << prov;
+                    }
+                    if have == 0 {
+                        send(&a.0, "part");
+                    }
                 }
-            })
-        })
-        .collect();
-    for t in ths {
-        let _ = t.join();
+            });
+        }
+    });
+    let (sums, done) = all.into_inner().unwrap();
+    send(&sums, "end");
+    // A part that failed now is only as good as before; ask for all of it next time.
+    Past { have: done, until: end, sums }.write(reset);
+}
+
+/// (day, kind, SRUM name) -> CPU 100 ns, sent, received, metered, notifications
+type Sums = HashMap<(i64, u32, String), [u64; 5]>;
+#[derive(Default)]
+struct Past {
+    /// Bit per SRUM provider that is complete up to `until`.
+    have: u32,
+    until: i64,
+    sums: Sums,
+}
+const PAST: &str = "usage.txt";
+/// Nothing of a deleted history stays behind.
+pub fn forget() {
+    let _ = std::fs::remove_file(cache::path(PAST));
+}
+impl Past {
+    fn read(reset: i64) -> Past {
+        std::fs::read_to_string(cache::path(PAST)).ok().and_then(|s| Past::parse(&s, reset)).unwrap_or_default()
+    }
+    fn parse(s: &str, reset: i64) -> Option<Past> {
+        let mut l = s.lines();
+        let h: Vec<i64> = l.next()?.split('\t').map_while(|v| v.parse().ok()).collect();
+        let &[1, r, have, until] = &h[..] else { return None };
+        if r != reset || until > now() {
+            return None;
+        }
+        let mut p = Past { have: have as u32, until, sums: HashMap::new() };
+        for l in l {
+            let f: Vec<&str> = l.split('\t').collect();
+            let &[day, kind, name, ..] = &f[..] else { return None };
+            let v: Vec<u64> = f[3..].iter().map_while(|v| v.parse().ok()).collect();
+            p.sums.insert((day.parse().ok()?, kind.parse().ok()?, name.into()), v.try_into().ok()?);
+        }
+        Some(p)
+    }
+    fn text(&self, reset: i64) -> String {
+        let mut o = format!("1\t{reset}\t{}\t{}\n", self.have, self.until);
+        for ((d, k, n), v) in self.sums.iter().filter(|x| x.1.iter().any(|v| *v != 0)) {
+            o += &format!("{d}\t{k}\t{n}\t{}\t{}\t{}\t{}\t{}\n", v[0], v[1], v[2], v[3], v[4]);
+        }
+        o
+    }
+    fn write(&self, reset: i64) {
+        cache::write(PAST, self.text(reset).as_bytes());
+    }
+}
+/// Totals over all days, for the window.
+fn send(sums: &Sums, end: &str) {
+    let mut t: HashMap<(u32, &str), [u64; 5]> = HashMap::new();
+    for ((_, k, n), v) in sums {
+        let s = t.entry((*k, n)).or_default();
+        (0..5).for_each(|i| s[i] += v[i]);
+    }
+    let mut o = String::new();
+    for ((k, n), v) in t.into_iter().filter(|x| x.1.iter().any(|v| *v != 0)) {
+        o += &format!("{k}\t{n}\t{}\t{}\t{}\t{}\t{}\n", v[0], v[1], v[2], v[3], v[4]);
+    }
+    o += &format!("{end}\n");
+    let mut so = std::io::stdout().lock();
+    // The window went away: stop working.
+    if so.write_all(o.as_bytes()).and_then(|_| so.flush()).is_err() {
+        std::process::exit(0);
+    }
+}
+fn filetime(t: &[u16; 8]) -> i64 {
+    let s = SYSTEMTIME { wYear: t[0], wMonth: t[1], wDayOfWeek: t[2], wDay: t[3], wHour: t[4], wMinute: t[5], wSecond: t[6], wMilliseconds: t[7] };
+    let mut f = FILETIME::default();
+    unsafe {
+        let _ = windows::Win32::System::Time::SystemTimeToFileTime(&s, &mut f);
+    }
+    (f.dwHighDateTime as i64) << 32 | f.dwLowDateTime as i64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn past_days_survive_a_round_trip() {
+        let p = Past { have: 3, until: 5, sums: [((9, 2, "a b_c".to_string()), [1, 2, 3, 4, 5]), ((8, 0, "x".into()), [0; 5])].into() };
+        let q = Past::parse(&p.text(7), 7).unwrap();
+        assert_eq!((q.have, q.until, q.sums.len(), q.sums[&(9, 2, "a b_c".to_string())]), (3, 5, 1, [1, 2, 3, 4, 5]));
+        // Another reset time, and a cut file.
+        assert!(Past::parse(&p.text(7), 8).is_none() && Past::parse(p.text(7).trim_end().trim_end_matches("\t5"), 7).is_none());
+    }
+    #[test]
+    fn times_convert_both_ways() {
+        let t = 133_800_000_000_000_000;
+        let s = systime(t);
+        assert_eq!(filetime(&[s.wYear, s.wMonth, s.wDayOfWeek, s.wDay, s.wHour, s.wMinute, s.wSecond, s.wMilliseconds]), t);
     }
 }

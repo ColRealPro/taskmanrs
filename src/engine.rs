@@ -1,5 +1,6 @@
 //! Background threads. The UI thread never waits on any of this: it receives a
 //! message, takes the newest snapshot out of a mutex and repaints.
+use crate::sys::cache::{Entry, Files};
 use crate::sys::perf::{Perf, PerfSampler};
 use crate::sys::procs::{file_info, FileInfo, Proc, Sampler, Static};
 use crate::sys::services::{Service, Services};
@@ -46,6 +47,8 @@ pub struct Engine {
     kick: Mutex<u32>,
     cv: Condvar,
     pub need_users: AtomicBool,
+    /// The first processes have their names, as far as they were known before.
+    pub named: AtomicBool,
     jobs: Mutex<Vec<Box<dyn FnOnce(&mut crate::app::App) + Send>>>,
 }
 
@@ -59,6 +62,7 @@ pub fn start(interval: u32, icon_px: i32) -> Arc<Engine> {
         kick: Mutex::new(0),
         cv: Condvar::new(),
         need_users: AtomicBool::new(false),
+        named: AtomicBool::new(false),
         jobs: Mutex::new(Vec::new()),
     });
     let (tx, rx) = mpsc::channel::<Vec<Arc<Static>>>();
@@ -117,6 +121,7 @@ impl Engine {
         let mut procs = Sampler::new();
         let mut perf = Perf::default();
         crate::sys::perf::statics(&mut perf);
+        crate::mark("  machine facts");
         // Overlaps with the first process walk; both are needed for the first frame.
         let early = std::thread::Builder::new().stack_size(256 << 10).spawn(|| {
             let mut s = Services::default();
@@ -134,6 +139,9 @@ impl Engine {
             let kick0 = *self.kick.lock().unwrap();
             let (busy, intr) = ps.cpu(&mut perf);
             let mut v = procs.sample(busy, intr);
+            if n == 0 {
+                crate::mark("  processes");
+            }
             ps.mem(&mut perf);
             (perf.cpu.threads, perf.cpu.handles) = v.iter().fold((0, 0), |a, p| (a.0 + p.threads, a.1 + p.handles));
             let fresh: Vec<_> = v.iter().filter(|p| !p.pseudo() && !known.contains(&(p.pid, p.st.create))).map(|p| p.st.clone()).collect();
@@ -226,63 +234,82 @@ impl Engine {
         };
         while let Ok(batch) = rx.recv() {
             let px = self.icon_px.load(Relaxed);
-            let t = Instant::now();
             // One representative process per distinct image; the rest share its result.
             let mut seen = HashSet::new();
-            let todo: Vec<&Arc<Static>> = batch.iter().filter(|s| !names.contains_key(&s.path) && seen.insert(s.path.as_str())).collect();
-            let got = spread(&todo, |s| {
-                let mut fi = file_info(&s.path);
-                if let Some(p) = packaged(s) {
-                    let n = p.app_name(&s.path);
-                    if !n.is_empty() {
-                        fi.desc = n;
-                    }
-                    if fi.company.is_empty() {
-                        fi.company = p.publisher.clone();
-                    }
-                }
-                Arc::new(fi)
-            });
-            names.extend(todo.iter().map(|s| s.path.clone()).zip(got));
-            for s in &batch {
-                let _ = s.file.set(names[&s.path].clone());
+            let all: Vec<&Arc<Static>> = batch.iter().filter(|s| !names.contains_key(&s.path) && seen.insert(s.path.as_str())).collect();
+            // Everything running at launch was most likely running last time too.
+            let mut files = (batch.len() > 50).then(|| Files::open("processes.bin", px));
+            let known: Vec<Option<Entry>> = files.as_ref().map_or(Vec::new(), |f| spread(&all, |s| f.get(&s.path).cloned()));
+            for (s, e) in all.iter().zip(known) {
+                let Some(e) = e else { continue };
+                names.insert(s.path.clone(), Arc::new(e.info));
+                pics.insert(s.path.clone(), e.icon.map_or(0, |i| self.add_icon(i)));
+                apps.insert(s.path.clone(), e.app);
             }
-            self.post(WM_META);
-            let t1 = t.elapsed();
-            for part in todo.chunks(32) {
-                let got = spread(part, |s| {
-                    let logo = packaged(s).and_then(|p| p.logo(&s.path, px, true)).and_then(|f| icons::from_png(&f, px));
-                    logo.or_else(|| icons::from_file(&s.path, 0, px))
-                });
-                for (s, i) in part.iter().zip(got) {
-                    pics.insert(s.path.clone(), i.map_or(0, |i| self.add_icon(i)));
-                }
+            let tell = |names: &HashMap<String, Arc<FileInfo>>, pics: &HashMap<String, u32>, apps: &HashMap<String, String>| {
                 for s in &batch {
-                    if let Some(i) = pics.get(&s.path) {
-                        let _ = s.icon.set(*i);
-                    }
+                    names.get(&s.path).map(|n| s.file.set(n.clone()));
+                    pics.get(&s.path).map(|i| s.icon.set(*i));
+                    apps.get(&s.path).map(|a| s.app.set(a.clone()));
                 }
+                self.named.store(true, Relaxed);
                 self.post(WM_META);
+            };
+            tell(&names, &pics, &apps);
+            let todo: Vec<&Arc<Static>> = all.iter().filter(|s| !names.contains_key(&s.path)).copied().collect();
+            if files.is_some() {
+                crate::mark(&format!("known names and icons: {} of {}", all.len() - todo.len(), all.len()));
             }
-            let t2 = t.elapsed();
-            for s in &todo {
-                // Without a description of its own a program keeps its file name.
-                let n = if names[&s.path].desc.is_empty() { None } else { packages::start_name(&s.path) };
-                apps.insert(s.path.clone(), n.unwrap_or_default());
+            if !todo.is_empty() {
+                let got = spread(&todo, |s| {
+                    let mut fi = file_info(&s.path);
+                    if let Some(p) = packaged(s) {
+                        let n = p.app_name(&s.path);
+                        if !n.is_empty() {
+                            fi.desc = n;
+                        }
+                        if fi.company.is_empty() {
+                            fi.company = p.publisher.clone();
+                        }
+                    }
+                    Arc::new(fi)
+                });
+                names.extend(todo.iter().map(|s| s.path.clone()).zip(got));
+                tell(&names, &pics, &apps);
+                for part in todo.chunks(32) {
+                    let got = spread(part, |s| {
+                        let logo = packaged(s).and_then(|p| p.logo(&s.path, px, true)).and_then(|f| icons::from_png(&f, px));
+                        logo.or_else(|| icons::from_file(&s.path, 0, px))
+                    });
+                    for (s, i) in part.iter().zip(got) {
+                        if let Some(f) = &mut files {
+                            f.put(&s.path, Entry { info: (*names[&s.path]).clone(), icon: i.clone(), ..Default::default() });
+                        }
+                        pics.insert(s.path.clone(), i.map_or(0, |i| self.add_icon(i)));
+                    }
+                    tell(&names, &pics, &apps);
+                }
             }
-            for s in &batch {
-                let _ = s.app.set(apps.get(&s.path).cloned().unwrap_or_default());
+            // Without a description of its own a program keeps its file name.
+            let start = |s: &&Arc<Static>| if names[&s.path].desc.is_empty() { String::new() } else { packages::start_name(&s.path).unwrap_or_default() };
+            apps.extend(todo.iter().map(|s| s.path.clone()).zip(spread(&todo, start)));
+            if !todo.is_empty() {
+                tell(&names, &pics, &apps);
             }
-            if batch.len() > 50 {
-                crate::mark(&format!("start menu names {:?}", t.elapsed() - t2));
-            }
-            self.post(WM_META);
             for s in &batch {
                 s.detail();
             }
             self.post(WM_META);
-            if batch.len() > 50 {
-                crate::mark(&format!("meta n={} files={} names {t1:?} icons {t2:?} details {:?}", batch.len(), todo.len(), t.elapsed()));
+            if let Some(mut f) = files {
+                crate::mark(&format!("all of {} processes known", batch.len()));
+                // A shortcut may have been renamed since; that shows from the next launch.
+                for s in &all {
+                    let n = if todo.iter().any(|t| t.path == s.path) { apps[&s.path].clone() } else { start(s) };
+                    if let Some(e) = f.get(&s.path).filter(|e| e.app != n).cloned() {
+                        f.put(&s.path, Entry { app: n, ..e });
+                    }
+                }
+                f.save(|p| names.contains_key(p));
             }
             // Processes without a path must not share one name.
             names.remove("");
@@ -292,7 +319,7 @@ impl Engine {
     }
 }
 /// Order-preserving map over a few short-lived threads.
-fn spread<T: Sync, R: Send>(v: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
+pub fn spread<T: Sync, R: Send>(v: &[T], f: impl Fn(&T) -> R + Sync) -> Vec<R> {
     let n = v.len().div_ceil(8).max(1);
     std::thread::scope(|s| {
         let h: Vec<_> = v.chunks(n).map(|c| s.spawn(|| c.iter().map(&f).collect::<Vec<R>>())).collect();

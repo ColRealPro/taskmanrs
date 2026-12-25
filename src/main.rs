@@ -50,6 +50,10 @@ fn main() {
     if let Some(t) = num("--history") {
         return history::helper(t);
     }
+    if args.iter().any(|a| a == "--bench") {
+        sys::util::lock_to(Vec::new());
+        return shot::bench();
+    }
     if args.iter().any(|a| a == "--shot") {
         sys::util::lock_to(Vec::new());
         return shot::run(&args);

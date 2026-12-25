@@ -52,7 +52,7 @@ impl Static {
         self.file.get().map(|f| f.company.as_str()).unwrap_or("")
     }
     pub fn open(&self, a: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Handle> {
-        unsafe { OpenProcess(a, false, self.pid).map(Handle) }
+        open_process(self.pid, a)
     }
     pub fn cmdline(&self) -> &str {
         self.cmd.get_or_init(|| read_cmdline(self.pid).unwrap_or_default())
@@ -269,6 +269,13 @@ struct Entry {
     seen: u32,
 }
 
+fn open_process(pid: u32, a: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Handle> {
+    unsafe { OpenProcess(a, false, pid).map(Handle) }
+}
+struct Sent(Handle);
+// SAFETY: a kernel handle belongs to the process, not to a thread.
+unsafe impl Send for Sent {}
+
 pub struct Sampler {
     buf: SysBuf,
     entries: HashMap<u32, Entry>,
@@ -352,6 +359,25 @@ impl Sampler {
             },
         };
         self.full = full;
+        // At launch hundreds of processes are new at once.
+        let mut opened: HashMap<u32, (Option<String>, Option<Handle>)> = HashMap::new();
+        if first {
+            crate::mark("    list from the kernel");
+            let (mut pids, mut p) = (Vec::new(), base);
+            loop {
+                let i = unsafe { &*(p as *const ProcInfo) };
+                if i.pid as u32 > 4 {
+                    pids.push(i.pid as u32);
+                }
+                if i.next == 0 {
+                    break;
+                }
+                p = unsafe { p.add(i.next as usize) };
+            }
+            let got = crate::engine::spread(&pids, |&pid| (image_path(pid), open_process(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok().map(Sent)));
+            opened.extend(pids.into_iter().zip(got.into_iter().map(|(p, h)| (p, h.map(|h| h.0)))));
+            crate::mark("    processes opened");
+        }
         let mut out = Vec::with_capacity(self.entries.len() + 32);
         let mut p = base;
         let mut sum = 0.0;
@@ -367,11 +393,12 @@ impl Sampler {
             if fresh {
                 let mut image = unsafe { i.name.get() };
                 let mut path = String::new();
+                let early = opened.remove(&pid);
                 match pid {
                     0 => image = "System Idle Process".into(),
                     4 => path = expand("%SystemRoot%\\System32\\ntoskrnl.exe"),
                     _ => {
-                        if let Some(n) = image_path(pid) {
+                        if let Some(n) = early.as_ref().map_or_else(|| image_path(pid), |e| e.0.clone()) {
                             path = self.dos_path(n);
                         }
                     }
@@ -380,7 +407,11 @@ impl Sampler {
                 if pid == 0 {
                     let _ = st.file.set(Arc::new(FileInfo::default()));
                 }
-                let h = if pid > 4 { st.open(PROCESS_QUERY_LIMITED_INFORMATION).ok() } else { None };
+                let h = match early {
+                    Some(e) => e.1,
+                    None if pid > 4 => st.open(PROCESS_QUERY_LIMITED_INFORMATION).ok(),
+                    None => None,
+                };
                 self.entries.insert(pid, Entry { st, h, cpu: 0, cycles: 0, disk: 0, net: 0, ws: 0, faults: 0, seen: 0 });
             }
             let e = self.entries.get_mut(&pid).unwrap();

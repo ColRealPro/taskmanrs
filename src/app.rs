@@ -412,13 +412,14 @@ impl App {
         let (e, px) = (self.eng.clone(), self.icon_px);
         self.eng.job(
             move || {
-                let v = startup::list();
-                let ic: Vec<u32> = v.iter().map(|i| crate::sys::icons::from_file(&i.path, 0, px).map_or(0, |p| e.add_icon(p))).collect();
-                (v, ic)
+                let (mut v, pics) = startup::list(px);
+                let ids: Vec<u32> = pics.into_iter().map(|p| e.add_icon(p)).collect();
+                v.iter_mut().filter(|i| i.icon > 0).for_each(|i| i.icon = ids[i.icon as usize - 1]);
+                v
             },
-            |a, (v, ic)| {
+            |a, v| {
+                crate::mark("startup apps");
                 a.start = v;
-                a.start.iter_mut().zip(ic).for_each(|(i, c)| i.icon = c);
                 a.rebuild();
                 a.sync_commands();
                 a.inv();
@@ -437,6 +438,7 @@ impl App {
         if gen != self.hist_gen {
             return;
         }
+        crate::mark(&format!("app history: {} apps, complete {end}", v.len()));
         self.hist = v;
         if end {
             self.hist_state = 2;
@@ -3279,6 +3281,7 @@ impl App {
                 (self.st.hist_since_lo, self.st.hist_since_hi) = (t.dwLowDateTime, t.dwHighDateTime);
                 self.dirty = true;
                 self.hist.clear();
+                crate::history::forget();
                 self.load_history();
                 self.rebuild();
                 self.inv_rect(self.body());

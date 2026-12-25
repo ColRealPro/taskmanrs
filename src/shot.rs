@@ -54,3 +54,50 @@ pub fn run(args: &[String]) {
     b.extend(px.iter().flat_map(|p| p.to_le_bytes()));
     let _ = std::fs::write(out, b);
 }
+
+/// `--bench`: what opening, drawing and updating each page costs.
+pub fn bench() {
+    let s = 1.0;
+    let t0 = Instant::now();
+    let ms = |t: Instant| t.elapsed().as_secs_f64() * 1e3;
+    let eng = engine::start(1000, 16);
+    let mut a = App::new(eng.clone(), Settings::default(), Page::Processes, s);
+    a.load_app_icon();
+    a.resize(969, 746);
+    let mut pump = |a: &mut App, d: u64| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(d) {
+            std::thread::sleep(Duration::from_millis(5));
+            a.on_snap();
+            for j in eng.take_jobs() {
+                j(a);
+            }
+        }
+    };
+    while a.snap.is_none() {
+        pump(&mut a, 5);
+    }
+    println!("rows {:.0}", ms(t0));
+    while !a.snap.as_ref().is_some_and(|s| s.rates) {
+        pump(&mut a, 5);
+    }
+    println!("rates {:.0}", ms(t0));
+    pump(&mut a, 3500);
+    for round in 0..2 {
+        for p in PAGES {
+            let t = Instant::now();
+            a.go(p);
+            let go = ms(t);
+            let t = Instant::now();
+            a.layout();
+            a.render();
+            let first = ms(t);
+            let mut v: Vec<f64> = (0..15).map(|_| { let t = Instant::now(); a.render(); ms(t) }).collect();
+            v.sort_by(f64::total_cmp);
+            let mut u: Vec<f64> = (0..15).map(|_| { let t = Instant::now(); a.rebuild(); a.layout(); ms(t) }).collect();
+            u.sort_by(f64::total_cmp);
+            println!("{round} {:<12} open {go:.2} first {first:.2} draw {:.2} update {:.2}", p.title(), v[7], u[7]);
+            pump(&mut a, 60);
+        }
+    }
+}
