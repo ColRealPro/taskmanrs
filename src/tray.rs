@@ -24,7 +24,7 @@ impl Tray {
         let first = self.level < 0;
         let px = unsafe { GetSystemMetricsForDpi_(self.hwnd) };
         let lvl = ((p.cpu.util / 100.0).clamp(0.0, 1.0) * 11.0).round() as i32;
-        let mem = if p.mem.total > 0 { (p.mem.in_use as f64 / p.mem.total as f64 * 100.0).round() } else { 0.0 };
+        let mem = if p.mem.total > 0 { (p.mem.used as f64 / p.mem.total as f64 * 100.0).round() } else { 0.0 };
         let disk = p.disk_active;
         let net = p.nets.iter().filter(|n| n.link > 0).map(|n| (n.send.max(n.recv)) / n.link as f64 * 100.0).fold(0f64, f64::max);
         let tip = format!("CPU {:.0}%\nMemory {mem:.0}%\nDisk {disk:.0}%\nNetwork {net:.0}%", p.cpu.util);

@@ -135,7 +135,7 @@ impl Engine {
             let (busy, intr) = ps.cpu(&mut perf);
             let mut v = procs.sample(busy, intr);
             ps.mem(&mut perf);
-            perf.mem.compressed = v.iter().find(|p| p.ppid == 4 && (p.st.image == "Memory Compression" || p.st.image == "MemCompression")).map_or(0, |p| p.ws);
+            (perf.cpu.threads, perf.cpu.handles) = v.iter().fold((0, 0), |a, p| (a.0 + p.threads, a.1 + p.handles));
             let fresh: Vec<_> = v.iter().filter(|p| !p.pseudo() && !known.contains(&(p.pid, p.st.create))).map(|p| p.st.clone()).collect();
             if known.len() > v.len() + 512 {
                 known = v.iter().map(|p| (p.pid, p.st.create)).collect();

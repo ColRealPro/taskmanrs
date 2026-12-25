@@ -179,7 +179,7 @@ impl Sum {
         let share = |v: f64, all: f64, pct: f32| if all > 0.0 { (v / all).min(1.0) * pct as f64 } else { 0.0 };
         match id {
             c::CPU => self.cpu as f64,
-            c::MEM => share(self.mem as f64, p.all.0, p.mem.in_use as f32 / p.mem.total.max(1) as f32 * 100.0),
+            c::MEM => share(self.mem as f64, p.all.0, p.mem.used as f32 / p.mem.total.max(1) as f32 * 100.0),
             c::DISK => share(self.disk, p.all.1, p.disk_active),
             c::NET => share(self.net, p.all.2, p.net_util),
             c::GPU => self.gpu as f64,
@@ -882,7 +882,7 @@ pub fn user_cell(s: &Snap, m: &Model, r: &Row, id: u16, st: &Settings, th: &Them
 pub fn totals(id: u16, p: &Perf, rates: bool) -> (String, bool) {
     let pct = |id: u16| match id {
         c::CPU => p.cpu.util,
-        c::MEM => p.mem.in_use as f32 / p.mem.total.max(1) as f32 * 100.0,
+        c::MEM => p.mem.used as f32 / p.mem.total.max(1) as f32 * 100.0,
         c::DISK => p.disk_active,
         c::NET => p.net_util,
         _ => p.gpu_util,

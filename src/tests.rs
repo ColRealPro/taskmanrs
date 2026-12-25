@@ -279,3 +279,70 @@ fn shades() {
     assert_eq!([1.9, 2.1].map(|v| heat(c::MEM, v)), [1, 2]);
     assert_eq!([0.0, 10.0, 30.0, 60.0, 90.0].map(level), [0, 1, 2, 3, 4]);
 }
+/// Expected texts follow the ladders in Taskmgr.exe build 26300.
+#[test]
+fn performance_texts() {
+    use crate::perfpage::*;
+    const M: u64 = 1 << 20;
+    const G: u64 = 1 << 30;
+    for (v, s) in [
+        (0, "0 MB"),
+        (M / 20, "0 MB"),
+        (M / 2, "0.5 MB"),
+        (75 * M, "75.0 MB"),
+        (100 * M, "100 MB"),
+        (1023 * M, "1,023 MB"),
+        (1023 * M + M / 2, "1.0 GB"),
+        (24 * G, "24.0 GB"),
+        (128 * G, "128 GB"),
+        (1863 * G, "1.8 TB"),
+        (100 << 40, "100 TB"),
+        (2 << 50, "2.0 PB"),
+    ] {
+        assert_eq!(size(v), s, "{v}");
+    }
+    assert_eq!(pair(24 * G, 32 * G), "24.0/32.0 GB");
+    assert_eq!(pair(96 * G, 128 * G), "96/128 GB");
+    assert_eq!(pair(G / 2, 128 * G), "0.5/128 GB");
+    assert_eq!((cache(512 << 10), cache(M), cache(8 * M), cache(128 * M)), ("512 KB".into(), "1.0 MB".into(), "8.0 MB".into(), "128 MB".into()));
+
+    for (v, s) in [(0.0, "0 KB/s"), (49.0, "0 KB/s"), (51.0, "0.1 KB/s"), (99_900.0, "99.9 KB/s"), (301_000.0, "301 KB/s"), (999_999.0, "1,000 KB/s"), (1e6, "1.0 MB/s"), (25e6, "25.0 MB/s"), (3.5e9, "3.5 GB/s")] {
+        assert_eq!(rate(v), s, "{v}");
+    }
+    assert_eq!((bits(0.0), bits(152e3), bits(5.7e6), bits(2.5e9)), ("0 Kbps".into(), "152 Kbps".into(), "5.7 Mbps".into(), "2.5 Gbps".into()));
+    assert_eq!((ms(0.0), ms(0.04), ms(1.44), ms(99.94), ms(99.96), ms(1234.0)), ("0 ms".into(), "0 ms".into(), "1.4 ms".into(), "99.9 ms".into(), "100 ms".into(), "1,234 ms".into()));
+
+    assert_eq!(net_scale(0.0), (100e3, "100 Kbps".into()));
+    assert_eq!(net_scale(450e3), (500e3, "500 Kbps".into()));
+    assert_eq!(net_scale(27e6), (54e6, "54 Mbps".into()));
+    assert_eq!(net_scale(5e11), (100e9, "100 Gbps".into()));
+    assert_eq!(disk_scale(102_400.0), (102_400.0, "100 KB/s".into()));
+    assert_eq!(disk_scale(102_401.0), (512_000.0, "500 KB/s".into()));
+    assert_eq!(disk_scale(150.0 * M as f32), (250.0 * M as f32, "250 MB/s".into()));
+    assert_eq!((net_mark(0.0), net_mark(2e6), disk_mark(5.0 * M as f32)), (None, Some((0.75, "3.6 Mbps")), Some((0.7, "7 MB/s"))));
+
+    let mut m = perf::Mem { speed_unit: "MHz", slot_info: vec![(0, 0), (16 * G, 3200)], in_use: 24 * G, compressed: G, squeezed: (3 * G, G), ..Default::default() };
+    assert_eq!(slots_tip(&m), "Slot 1: empty\nSlot 2: 16.0 GB, 3200 MHz");
+    m.slot_info = vec![(0, 0); 12];
+    assert!(slots_tip(&m).ends_with("Slot 9: empty\n..."));
+    assert!(in_use_tip(&m).starts_with("In use (24,576 MB)") && in_use_tip(&m).ends_with("an estimated 3,072 MB of data, saving the system 2,048 MB of memory"));
+}
+#[test]
+fn performance_values() {
+    use perf::*;
+    // Writes add time but not operations.
+    assert_eq!((response(4, 80_000), response(0, 80_000), response(0, 0)), (2.0, 8.0, 0.0));
+    assert_eq!((degrees(490), degrees(49_000)), (49, 49));
+    assert_eq!((vram_gap(8024 << 20), vram_gap(0)), (168 << 20, 0));
+    let r = |s: &str, p, x| v6_rank(&s.parse().unwrap(), p, x);
+    // Router prefix with hardware suffix, then other fixed addresses, then link-local; never temporary ones.
+    assert!(r("2001:db8::1", 4, 4) > r("2001:db8::1", 1, 1) && r("2001:db8::1", 1, 1) > r("fe80::1", 2, 4) && r("fe80::1", 2, 4) > r("fe80::1", 1, 1));
+    assert_eq!(r("2001:db8::1", 4, 5), 0);
+    let mut p = Perf::default();
+    statics(&mut p);
+    let mut s = PerfSampler::new();
+    s.mem(&mut p);
+    assert!(p.cpu.base_ghz > 0.1 && p.cpu.ghz > 0.1 && p.cpu.uptime > 0);
+    let m = &p.mem;
+    assert!(m.used == m.total - m.avail && m.commit < m.commit_limit && m.total <= m.installed.max(m.total));
+}

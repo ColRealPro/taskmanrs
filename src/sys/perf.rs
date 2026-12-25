@@ -42,7 +42,7 @@ impl Hist {
 }
 
 // ---- perflib v2 -----------------------------------------------------------
-// The GPU and frequency counters come straight from the kernel providers via
+// The GPU counters come straight from the kernel providers via
 // the consumer API that PDH itself sits on, without loading PDH.
 
 #[link(name = "advapi32")]
@@ -51,6 +51,15 @@ extern "system" {
     fn PerfCloseQueryHandle(h: isize) -> u32;
     fn PerfAddCounters(h: isize, ids: *mut u8, cb: u32) -> u32;
     fn PerfQueryCounterData(h: isize, buf: *mut u8, cb: u32, need: *mut u32) -> u32;
+}
+#[link(name = "nsi", kind = "raw-dylib")]
+extern "system" {
+    fn NsiGetAllParameters(store: u32, module: *const [u32; 6], object: u32, key: *const u64, kl: u32, rw: *mut u8, rwl: u32, dy: *mut u8, dyl: u32, st: *mut u8, stl: u32) -> u32;
+}
+#[link(name = "cfgmgr32", kind = "raw-dylib")]
+extern "system" {
+    fn CM_Get_Device_Interface_List_SizeW(n: *mut u32, class: *const GUID, dev: *const u16, flags: u32) -> u32;
+    fn CM_Get_Device_Interface_ListW(class: *const GUID, dev: *const u16, buf: *mut u16, n: u32, flags: u32) -> u32;
 }
 
 pub struct Counter {
@@ -66,7 +75,6 @@ impl Drop for Counter {
 }
 const GPU_ENGINE: GUID = GUID::from_u128(0x978c167d_4764_4d9c_9824_14747351dc81);
 const GPU_PROC_MEM: GUID = GUID::from_u128(0xf802502b_77b4_4713_81b3_3be05759da5d);
-const CPU_INFO: GUID = GUID::from_u128(0xb4fc721a_0378_476f_89ba_a5a79f810b36);
 
 impl Counter {
     pub fn new(set: GUID, id: u32, inst: &str) -> Option<Counter> {
@@ -111,15 +119,6 @@ impl Counter {
         }
         None
     }
-    fn one(&mut self) -> Option<u64> {
-        let b = self.query()?;
-        let u = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
-        if u(48)? != 0 {
-            return None;
-        }
-        let n = u(64)?;
-        Some(if n == 8 { u(72)? as u64 | (u(76)? as u64) << 32 } else { u(72)? as u64 })
-    }
     /// Visit (instance name as UTF-16, value).
     fn each(&mut self, mut f: impl FnMut(&[u16], u64)) -> Option<()> {
         let b = self.query()?;
@@ -156,8 +155,10 @@ pub struct Cpu {
     pub sockets: u32,
     pub cores: u32,
     pub logical: u32,
-    pub virt: bool,
-    pub hypervisor: bool,
+    /// Logical processors and cores of the whole machine, as the hypervisor under this Windows counts them.
+    pub host: Option<(u32, u32)>,
+    /// 0 not capable, 1 in a virtual machine, 2 on the hypervisor, 3 on, 4 off, 5 off but Hyper-V capable, 6 off and not capable
+    pub virt: u8,
     pub l1: u64,
     pub l2: u64,
     pub l3: u64,
@@ -181,8 +182,13 @@ pub struct Mem {
     pub total: u64,
     pub installed: u64,
     pub avail: u64,
+    /// Everything not available, modified pages included.
+    pub used: u64,
+    /// `used` without the modified pages.
     pub in_use: u64,
     pub compressed: u64,
+    /// Bytes put into compression and bytes they became.
+    pub squeezed: (u64, u64),
     pub modified: u64,
     pub standby: u64,
     pub free: u64,
@@ -191,6 +197,8 @@ pub struct Mem {
     pub paged: u64,
     pub nonpaged: u64,
     pub speed: u32,
+    /// "MT/s" or "MHz"
+    pub speed_unit: &'static str,
     pub used_slots: u32,
     pub slots: u32,
     pub form: String,
@@ -203,6 +211,9 @@ pub struct Disk {
     pub index: u32,
     pub letters: Vec<String>,
     pub model: String,
+    /// "SSD"
+    pub base: &'static str,
+    /// "SSD (NVMe)"
     pub kind: String,
     pub capacity: u64,
     pub formatted: u64,
@@ -247,6 +258,7 @@ pub struct Net {
 #[derive(Default, Clone)]
 pub struct Engine {
     pub name: String,
+    node: u32,
     pub util: f32,
     pub hist: Hist,
     last: i64,
@@ -325,8 +337,6 @@ struct DiskPerf {
 pub struct PerfSampler {
     prev: Vec<CpuTimes>,
     last: Instant,
-    freq: Option<(Counter, Counter)>,
-    freq_prev: (u64, u32),
     disks: HashMap<u32, DiskIo>,
     engines: Option<Counter>,
     gmem: Option<(Counter, Counter)>,
@@ -356,8 +366,6 @@ impl PerfSampler {
         PerfSampler {
             prev: Vec::new(),
             last: Instant::now(),
-            freq: None,
-            freq_prev: (0, 0),
             disks: HashMap::new(),
             engines: None,
             gmem: None,
@@ -389,12 +397,11 @@ impl PerfSampler {
         if first {
             self.prev = now.clone();
         }
-        let n = now.len().max(1) as f64;
         let c = &mut p.cpu;
         if c.per.len() != now.len() {
             c.per = vec![Default::default(); now.len()];
         }
-        let (mut busy, mut kern, mut intr) = (0.0, 0.0, 0.0);
+        let (mut all, mut busy, mut kern, mut intr) = (0.0, 0.0, 0.0, 0.0);
         for (i, (a, b)) in self.prev.iter().zip(&now).enumerate() {
             let tot = ((b.kernel - a.kernel) + (b.user - a.user)) as f64;
             if tot <= 0.0 {
@@ -405,14 +412,15 @@ impl PerfSampler {
                 continue;
             }
             let idle = (b.idle - a.idle) as f64;
-            let bu = ((tot - idle) / tot).clamp(0.0, 1.0);
-            let ke = (((b.kernel - a.kernel) as f64 - idle) / tot).clamp(0.0, 1.0);
-            busy += bu / n;
-            kern += ke / n;
-            intr += ((b.dpc - a.dpc + b.isr - a.isr) as f64 / tot).clamp(0.0, 1.0) / n;
-            c.per[i].0.push(bu as f32 * 100.0);
-            c.per[i].1.push(ke as f32 * 100.0);
+            let (bu, ke) = (tot - idle, (b.kernel - a.kernel) as f64 - idle);
+            all += tot;
+            busy += bu;
+            kern += ke;
+            intr += (b.dpc - a.dpc + b.isr - a.isr) as f64;
+            c.per[i].0.push((bu / tot).clamp(0.0, 1.0) as f32 * 100.0);
+            c.per[i].1.push((ke / tot).clamp(0.0, 1.0) as f32 * 100.0);
         }
+        let [busy, kern, intr] = [busy, kern, intr].map(|v| if all > 0.0 { f64::clamp(v / all, 0.0, 1.0) } else { 0.0 });
         self.prev = now;
         if !first {
             c.util = busy as f32 * 100.0;
@@ -426,12 +434,14 @@ impl PerfSampler {
 
     pub fn mem(&mut self, p: &mut Perf) {
         use windows::Win32::System::ProcessStatus::*;
-        use windows::Win32::System::SystemInformation::*;
         let m = &mut p.mem;
         let mut pi = PERFORMANCE_INFORMATION { cb: size_of::<PERFORMANCE_INFORMATION>() as u32, ..Default::default() };
         unsafe {
             let _ = GetPerformanceInfo(&mut pi, pi.cb);
-            p.cpu.uptime = GetTickCount64() / 1000;
+        }
+        // {boot, now, ...}: counts time asleep, like Task Manager's Up time.
+        if let Some(t) = sys::<[i64; 6]>(3) {
+            p.cpu.uptime = ((t[1] - t[0]).max(0) / 10_000_000) as u64;
         }
         let pg = pi.PageSize as u64;
         p.cpu.procs = pi.ProcessCount;
@@ -451,8 +461,28 @@ impl PerfSampler {
         } else {
             m.standby = m.avail;
         }
+        // {total, available, resident available, committed, shared committed, limit, peak} in bytes
+        if let Some(b) = sys::<[u64; 7]>(182) {
+            (m.total, m.avail, m.commit, m.commit_limit) = (b[0], b[1], b[3], b[5]);
+        }
+        m.used = m.total.saturating_sub(m.avail);
         m.in_use = m.total.saturating_sub(m.modified + m.standby + m.free);
-        m.hist.push(m.in_use as f32);
+        #[repr(C)]
+        struct Store {
+            ver: u32,
+            class: u32,
+            data: *mut [u64; 6],
+            len: u32,
+        }
+        // {version | pid, working set, bytes compressed, bytes stored, ...}
+        let mut d = [4u64, 0, 0, 0, 0, 0];
+        let mut q = Store { ver: 1, class: 22, data: &mut d, len: 0x30 };
+        let mut l = 0;
+        if unsafe { NtQuerySystemInformation(109, &mut q as *mut _ as _, size_of::<Store>() as u32, &mut l) } >= 0 {
+            m.compressed = d[1].min(m.in_use);
+            m.squeezed = (d[2], d[3]);
+        }
+        m.hist.push(m.used as f32);
     }
 
     pub fn rest(&mut self, p: &mut Perf) -> HashMap<u32, ProcGpu> {
@@ -460,33 +490,10 @@ impl PerfSampler {
         let dt = (now - self.last).as_secs_f64().max(0.001);
         self.last = now;
         self.n += 1;
-        self.speed(p);
+        speed(&mut p.cpu);
         self.disk(p);
         self.net(p, dt);
         self.gpu(p, dt)
-    }
-
-    fn speed(&mut self, p: &mut Perf) {
-        if self.freq.is_none() && self.n == 1 {
-            self.freq = Counter::new(CPU_INFO, 24, "_Total").zip(Counter::new(CPU_INFO, 25, "_Total"));
-        }
-        let c = &mut p.cpu;
-        if let Some((a, b)) = &mut self.freq {
-            if let (Some(x), Some(y)) = (a.one(), b.one()) {
-                let y = y as u32;
-                let (dx, dy) = (x.wrapping_sub(self.freq_prev.0), y.wrapping_sub(self.freq_prev.1));
-                if self.freq_prev.0 != 0 && dy > 0 {
-                    let r = dx as f64 / dy as f64 / 100.0;
-                    if r < 10.0 {
-                        c.ghz = (c.base_ghz as f64 * r) as f32;
-                    }
-                }
-                self.freq_prev = (x, y);
-            }
-        }
-        if c.ghz == 0.0 {
-            c.ghz = c.base_ghz;
-        }
     }
 
     // ---- disks ------------------------------------------------------------
@@ -494,42 +501,42 @@ impl PerfSampler {
     fn enum_disks(&mut self, p: &mut Perf) {
         use windows::Win32::Storage::FileSystem::*;
         const VOL_EXTENTS: u32 = 0x0056_0000;
-        let mut vols: Vec<(String, u32, u64)> = Vec::new();
-        let mask = unsafe { GetLogicalDrives() };
-        for i in 0..26u32 {
-            if mask >> i & 1 == 0 {
-                continue;
+        // (disk, offset, length, letter or folder)
+        let mut vols: Vec<(u32, u64, u64, Vec<String>)> = Vec::new();
+        let mut name = [0u16; 64];
+        let find = unsafe { FindFirstVolumeW(&mut name) };
+        let mut more = find.is_ok();
+        while more {
+            let v = from_wide(&name);
+            if let Some(h) = open_dev(v.trim_end_matches('\\')) {
+                let mut b = [0u64; 128];
+                if ioctl(h.0, VOL_EXTENTS, &[], b.as_mut_ptr() as _, 1024).is_some() {
+                    let mut at = [0u16; 1024];
+                    let w = wide(&v);
+                    let _ = unsafe { GetVolumePathNamesForVolumeNameW(PCWSTR(w.as_ptr()), Some(&mut at), &mut 0) };
+                    let at: Vec<String> = at.split(|c| *c == 0).take_while(|s| !s.is_empty()).map(String::from_utf16_lossy).collect();
+                    for k in 0..(b[0] as u32 as usize).min(41) {
+                        vols.push((b[1 + k * 3] as u32, b[2 + k * 3], b[3 + k * 3], at.clone()));
+                    }
+                }
             }
-            let l = format!("{}:", (b'A' + i as u8) as char);
-            let root = wide(&format!("{l}\\"));
-            let t = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
-            if t != 3 && t != 2 {
-                continue;
-            }
-            let Some(h) = open_dev(&format!("\\\\.\\{l}")) else { continue };
-            let mut b = [0u64; 32];
-            if ioctl(h.0, VOL_EXTENTS, &[], b.as_mut_ptr() as _, 256).is_none() {
-                continue;
-            }
-            let n = b[0] as u32 as usize;
-            let mut size = 0u64;
-            let _ = unsafe { GetDiskFreeSpaceExW(PCWSTR(root.as_ptr()), None, Some(&mut size), None) };
-            for k in 0..n.min(8) {
-                vols.push((l.clone(), b[1 + k * 3] as u32, if k == 0 { size } else { 0 }));
-            }
+            more = find.as_ref().is_ok_and(|f| unsafe { FindNextVolumeW(*f, &mut name) }.is_ok());
         }
+        if let Ok(f) = find {
+            let _ = unsafe { FindVolumeClose(f) };
+        }
+        vols.sort_by_key(|v| (v.0, v.1));
         let sysdrive = expand("%SystemDrive%");
         let pagefiles: Vec<String> = Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management")
-            .map(|k| k.multi("ExistingPageFiles"))
-            .unwrap_or_default()
-            .iter()
-            .filter_map(|s| s.trim_start_matches("\\??\\").get(..2).map(|s| s.to_uppercase()))
-            .collect();
+            .map(|k| k.multi("PagingFiles").into_iter().chain(k.multi("ExistingPageFiles").into_iter().take(1)).collect())
+            .unwrap_or_default();
+        let pagefiles: Vec<String> = pagefiles.iter().filter_map(|s| s.trim_start_matches("\\??\\").get(..2).map(|s| s.to_uppercase())).collect();
+        let mut names = None;
         let mut out: Vec<Disk> = Vec::new();
         for i in 0..64u32 {
             let Some(h) = open_dev(&format!("\\\\.\\PhysicalDrive{i}")) else {
                 self.disks.remove(&i);
-                if i > 32 && !vols.iter().any(|v| v.1 >= i) {
+                if i > 32 && !vols.iter().any(|v| v.0 >= i) {
                     break;
                 }
                 continue;
@@ -541,10 +548,21 @@ impl PerfSampler {
                 d.capacity = g[3];
             }
             if d.model.is_empty() {
-                (d.model, d.kind) = disk_ident(&h);
+                let bus = disk_ident(&h, &mut d, g[1] as u32);
+                // A mounted disk image
+                if bus == 15 {
+                    continue;
+                }
+                if let Some(n) = names.get_or_insert_with(disk_names).get(&i) {
+                    d.model = n.clone();
+                }
             }
-            d.letters = vols.iter().filter(|v| v.1 == i).map(|v| v.0.clone()).collect();
-            d.formatted = vols.iter().filter(|v| v.1 == i).map(|v| v.2).sum();
+            let on = || vols.iter().filter(|v| v.0 == i);
+            d.letters = on().flat_map(|v| &v.3).filter(|l| l.len() <= 3).map(|l| l.trim_end_matches('\\').to_string()).collect();
+            if d.letters.is_empty() {
+                d.letters.extend(on().flat_map(|v| &v.3).next_back().cloned());
+            }
+            d.formatted = on().map(|v| v.2).sum();
             d.system = d.letters.iter().any(|l| l.eq_ignore_ascii_case(&sysdrive));
             d.pagefile = d.letters.iter().any(|l| pagefiles.contains(l));
             self.disks.entry(i).or_insert(DiskIo { h, prev: None });
@@ -568,9 +586,7 @@ impl PerfSampler {
             if let Some(o) = &io.prev {
                 let q = (c.query_t - o.query_t).max(1) as f64;
                 d.active = ((1.0 - (c.idle_t - o.idle_t) as f64 / q) * 100.0).clamp(0.0, 100.0) as f32;
-                let n = c.reads.wrapping_sub(o.reads) + c.writes.wrapping_sub(o.writes);
-                let t = (c.read_t - o.read_t) + (c.write_t - o.write_t);
-                d.resp = if n > 0 { (t as f64 / 1e4 / n as f64) as f32 } else { 0.0 };
+                d.resp = response(c.reads.wrapping_sub(o.reads), (c.read_t - o.read_t) + (c.write_t - o.write_t));
                 d.read = (c.read - o.read).max(0) as f64 / (q / 1e7);
                 d.write = (c.written - o.written).max(0) as f64 / (q / 1e7);
                 d.h_active.push(d.active);
@@ -598,7 +614,7 @@ impl PerfSampler {
                 n.up = false;
                 continue;
             }
-            n.up = r.OperStatus == IfOperStatusUp;
+            n.up = r.OperStatus == IfOperStatusUp && r.MediaConnectState == MediaConnectStateConnected;
             let now = (r.OutOctets, r.InOctets);
             let pk = (r.OutUcastPkts, r.InUcastPkts);
             let nu = (r.OutNUcastPkts, r.InNUcastPkts);
@@ -632,9 +648,9 @@ impl PerfSampler {
         for g in &mut p.gpus {
             let luid = LUID { LowPart: g.luid as u32, HighPart: (g.luid >> 32) as i32 };
             let mut top = 0f32;
-            for (i, e) in g.engines.iter_mut().enumerate() {
+            for e in g.engines.iter_mut() {
                 let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
-                q.Anonymous.QueryNode.NodeId = i as u32;
+                q.Anonymous.QueryNode.NodeId = e.node;
                 unsafe {
                     if D3DKMTQueryStatistics(&q) != STATUS_SUCCESS {
                         continue;
@@ -664,7 +680,7 @@ impl PerfSampler {
             unsafe {
                 let mut t = D3DKMT_ADAPTER_PERFDATA::default();
                 let mut q = D3DKMT_QUERYADAPTERINFO { hAdapter: g.handle, Type: KMTQUERYADAPTERINFOTYPE(62), pPrivateDriverData: &mut t as *mut _ as _, PrivateDriverDataSize: size_of_val(&t) as u32 };
-                g.temp = (D3DKMTQueryAdapterInfo(&mut q) == STATUS_SUCCESS && t.Temperature > 0).then_some(t.Temperature / 10);
+                g.temp = (D3DKMTQueryAdapterInfo(&mut q) == STATUS_SUCCESS && t.Temperature > 0).then_some(degrees(t.Temperature));
             }
             g.util = top;
             g.hist.push(top);
@@ -678,7 +694,7 @@ impl PerfSampler {
 
         let mut out: HashMap<u32, ProcGpu> = HashMap::new();
         let mut cur = HashMap::with_capacity(self.eng_prev.len() + 16);
-        let idx = |luid: u64| p.gpus.iter().find(|g| g.luid == luid).map(|g| g.index as u8);
+        let idx = |luid: u64, node: u32| p.gpus.iter().find(|g| g.luid == luid).and_then(|g| Some((g.index as u8, g.engines.iter().position(|e| e.node == node)? as u8)));
         if let Some(c) = &mut self.engines {
             let prev = &self.eng_prev;
             c.each(|name, v| {
@@ -694,7 +710,7 @@ impl PerfSampler {
                     let e = out.entry(pid).or_default();
                     if u > e.util {
                         e.util = u;
-                        e.engine = idx(luid).map(|g| (g, k.2 as u8));
+                        e.engine = idx(luid, k.2);
                     }
                 }
             });
@@ -740,16 +756,39 @@ fn parse_inst(n: &[u16]) -> Option<(u32, u64, Option<u32>)> {
     (k >= 3).then_some((nums[0] as u32, nums[1] << 32 | nums[2], (k == 5).then_some(nums[4] as u32)))
 }
 
-fn disk_ident(h: &Handle) -> (String, String) {
+/// Milliseconds over the last interval. Reads and writes are timed together but
+/// Task Manager divides by the reads alone, and not at all when there were none.
+pub fn response(reads: u32, t: i64) -> f32 {
+    (t.max(0) as f64 / 1e4 / reads.max(1) as f64) as f32
+}
+/// Tenths of a degree; some AMD drivers report thousandths.
+pub fn degrees(t: u32) -> u32 {
+    if t / 10 >= 1000 { t / 1000 } else { t / 10 }
+}
+
+/// Mean clock of all processors, and the highest nominal one.
+fn speed(c: &mut Cpu) {
+    use windows::Win32::System::Power::*;
+    // {number, max, current, limit, ...} in MHz
+    let mut b = vec![[0u32; 6]; c.logical.max(1) as usize];
+    let n = (b.len() * 24) as u32;
+    if unsafe { CallNtPowerInformation(ProcessorInformation, None, 0, Some(b.as_mut_ptr() as _), n) } == STATUS_SUCCESS {
+        // Only this processor group is filled in.
+        b.retain(|p| p[1] > 0);
+        c.ghz = b.iter().map(|p| p[2] as f32).sum::<f32>() / b.len().max(1) as f32 / 1000.0;
+        c.base_ghz = b.iter().map(|p| p[1]).max().unwrap_or(0) as f32 / 1000.0;
+    }
+}
+
+/// Fills in the model and type of a disk, returns its bus.
+fn disk_ident(h: &Handle, d: &mut Disk, media: u32) -> u32 {
     const QUERY: u32 = 0x002D_1400;
     let mut b = [0u64; 128];
     let p = b.as_mut_ptr() as *mut u8;
-    let mut model = String::new();
-    let (mut bus, mut removable) = (0u32, false);
+    let mut bus = 0u32;
     if ioctl(h.0, QUERY, &[0u8; 12], p, 1024).is_some() {
         let raw = unsafe { std::slice::from_raw_parts(p, 1024) };
         let u = |o: usize| u32::from_le_bytes(raw[o..o + 4].try_into().unwrap()) as usize;
-        removable = raw[10] != 0;
         bus = u(28) as u32;
         let s = |o: usize| {
             if o == 0 || o >= 1024 {
@@ -758,27 +797,80 @@ fn disk_ident(h: &Handle) -> (String, String) {
             let e = raw[o..].iter().position(|&c| c == 0).unwrap_or(0);
             String::from_utf8_lossy(&raw[o..o + e]).trim().to_string()
         };
-        model = format!("{} {}", s(u(12)), s(u(16))).trim().to_string();
+        d.model = format!("{} {}", s(u(12)), s(u(16))).trim().to_string();
     }
     let mut q = [0u8; 12];
     q[0] = 7;
     let mut pen = [0u32; 3];
-    let seek = ioctl(h.0, QUERY, &q, pen.as_mut_ptr() as _, 12).map(|_| pen[2] & 0xff != 0);
-    let busn = match bus {
-        1 => "SCSI", 2 => "ATAPI", 3 => "ATA", 4 => "1394", 5 => "SSA", 6 => "Fibre Channel", 7 => "USB", 8 => "RAID", 9 => "iSCSI", 10 => "SAS", 11 => "SATA",
-        12 => "SD", 13 => "MMC", 14 | 15 => "Virtual", 16 => "Spaces", 17 => "NVMe", 18 => "SCM", 19 => "UFS", _ => "",
+    let seek = ioctl(h.0, QUERY, &q, pen.as_mut_ptr() as _, 12).is_none_or(|_| pen[2] & 0xff != 0);
+    let mut hot = [0u8; 8];
+    let removable = ioctl(h.0, 0x002D_0C14, &[], hot.as_mut_ptr(), 8).is_some() && hot[4] != 0 && hot[6] != 0;
+    let name = match bus {
+        0 => "", 1 => "SCSI", 2 => "ATAPI", 3 => "ATA", 4 => "1394", 5 => "SSA", 6 => "Fibre Channel", 7 => "USB", 8 => "RAID", 9 => "iSCSI", 10 => "SAS", 11 => "SATA",
+        12 => "SD", 13 => "MMC", 14 | 15 => "Virtual", 16 => "Spaces", 17 => "NVMe", 18 => "SCM", 19 => "UFS", _ => "Unknown",
     };
-    let base = if removable || bus == 7 {
-        "Removable"
-    } else {
-        match seek {
-            Some(true) => "HDD",
-            Some(false) => "SSD",
-            None if bus == 17 => "SSD",
-            None => "Unknown",
+    d.base = match bus {
+        _ if removable => "Removable",
+        18 => "Persistent Memory",
+        7 => "USB",
+        12 => "SD",
+        // Anything but fixed media
+        _ if media != 12 => "Unknown",
+        _ if seek => "HDD",
+        _ => "SSD",
+    };
+    d.kind = if name.is_empty() || d.base == "Unknown" { d.base.into() } else { format!("{} ({name})", d.base) };
+    bus
+}
+
+/// Disk number -> the name Device Manager shows.
+fn disk_names() -> HashMap<u32, String> {
+    const DISK: GUID = GUID::from_u128(0x53f56307_b6bf_11d0_94f2_00a0c91efb8b);
+    let mut out = HashMap::new();
+    let mut n = 0;
+    let mut b = Vec::new();
+    unsafe {
+        if CM_Get_Device_Interface_List_SizeW(&mut n, &DISK, std::ptr::null(), 0) != 0 {
+            return out;
         }
+        b.resize(n as usize, 0u16);
+        if CM_Get_Device_Interface_ListW(&DISK, std::ptr::null(), b.as_mut_ptr(), n, 0) != 0 {
+            return out;
+        }
+    }
+    for path in b.split(|c| *c == 0).filter(|p| !p.is_empty()).map(String::from_utf16_lossy) {
+        // {device type, number, partition}
+        let mut num = [0u32; 3];
+        if open_dev(&path).and_then(|h| ioctl(h.0, 0x002D_1080, &[], num.as_mut_ptr() as _, 12)).is_none() {
+            continue;
+        }
+        // \\?\scsi#disk&ven_x#5&1#{class}
+        let id = path.trim_start_matches("\\\\?\\").rsplit_once('#').map_or("", |p| p.0).replace('#', "\\");
+        let key = Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &format!("SYSTEM\\CurrentControlSet\\Enum\\{id}"));
+        if let Some(s) = key.and_then(|k| k.str("FriendlyName").or_else(|| k.str("DeviceDesc"))) {
+            out.insert(num[1], s.rsplit(';').next().unwrap_or(&s).trim().to_string());
+        }
+    }
+    out
+}
+
+/// How good an IPv6 address is for showing; temporary ones never are.
+pub fn v6_rank(ip: &std::net::Ipv6Addr, prefix: i32, suffix: i32) -> u32 {
+    let base = match ip.segments()[0] & 0xffc0 {
+        0xfe80 => 10,
+        0xfec0 => 30,
+        _ => 50,
     };
-    (model, if busn.is_empty() { base.into() } else { format!("{base} ({busn})") })
+    // Prefix from the router (or the well-known one), suffix from the hardware address.
+    let ll = suffix == 4 && prefix == if base == 10 { 2 } else { 4 };
+    if suffix == 5 { 0 } else { base + if ll { 10 } else { 0 } }
+}
+
+/// NDIS marks the adapters no user interface should list.
+fn hidden(luid: u64) -> bool {
+    const NDIS: [u32; 6] = [0x18, 1, 0xeb00_4a11, 0x11d4_9b1a, 0x5000_2391, 0xbc59_7704];
+    let mut b = [0u32; 0x111];
+    unsafe { NsiGetAllParameters(1, &NDIS, 0, &luid, 8, b.as_mut_ptr() as _, 0x444, std::ptr::null_mut(), 0, std::ptr::null_mut(), 0) == 0 && b[0x110] == 1 }
 }
 
 fn enum_nets(p: &mut Perf) {
@@ -788,6 +880,10 @@ fn enum_nets(p: &mut Perf) {
     let mut buf = vec![0u64; 4096];
     let mut l = (buf.len() * 8) as u32;
     let fl = GAA_FLAG_SKIP_ANYCAST | GAA_FLAG_SKIP_MULTICAST | GAA_FLAG_SKIP_DNS_SERVER;
+    let ndis = |luid: u64| unsafe {
+        let mut r = MIB_IF_ROW2 { InterfaceLuid: NET_LUID_LH { Value: luid }, ..Default::default() };
+        (GetIfEntry2(&mut r) == NO_ERROR).then_some((r.PhysicalMediumType.0, r.OperStatus == IfOperStatusUp && r.MediaConnectState == MediaConnectStateConnected))
+    };
     let mut out = Vec::new();
     unsafe {
         let mut e = GetAdaptersAddresses(AF_UNSPEC.0 as u32, fl, None, Some(buf.as_mut_ptr() as _), &mut l);
@@ -801,45 +897,54 @@ fn enum_nets(p: &mut Perf) {
             let x = &*a;
             a = x.Next;
             let known = p.nets.iter().find(|n| n.luid == x.Luid.Value);
-            if !matches!(x.IfType, 6 | 71 | 243 | 244) || x.OperStatus != IfOperStatusUp {
+            // PPP, loopback, tunnel, virtual
+            if matches!(x.IfType, 23 | 24 | 53 | 131) || hidden(x.Luid.Value) {
                 continue;
             }
+            let Some((medium, true)) = ndis(x.Luid.Value) else { continue };
             let mut n = known.cloned().unwrap_or_default();
             n.luid = x.Luid.Value;
             n.alias = from_pw(x.FriendlyName);
             n.adapter = from_pw(x.Description);
             n.dns = from_pw(x.DnsSuffix);
-            n.title = match x.IfType {
-                71 => "Wi-Fi",
-                243 | 244 => "Mobile",
-                _ if n.adapter.contains("Bluetooth") => "Bluetooth",
+            n.title = match medium {
+                1 | 9 => "Wi-Fi",
+                8 | 12 => "Mobile",
+                10 => "Bluetooth",
                 _ => "Ethernet",
             }
             .into();
-            n.ctype = n.title.clone();
+            n.ctype = if medium == 10 { "Bluetooth PAN".into() } else { n.title.clone() };
             n.up = true;
             (n.ipv4, n.ipv6) = (String::new(), String::new());
             let mut u = x.FirstUnicastAddress;
+            let mut best = 0;
             while !u.is_null() {
-                let sa = (*u).Address.lpSockaddr;
+                let a = &*u;
+                u = a.Next;
+                let sa = a.Address.lpSockaddr;
+                if a.DadState != IpDadStatePreferred {
+                    continue;
+                }
                 match (*sa).sa_family {
-                    AF_INET if n.ipv4.is_empty() => {
+                    AF_INET => {
                         let b = (*(sa as *const SOCKADDR_IN)).sin_addr.S_un.S_un_b;
                         n.ipv4 = format!("{}.{}.{}.{}", b.s_b1, b.s_b2, b.s_b3, b.s_b4);
                     }
                     AF_INET6 => {
                         let s6 = &*(sa as *const SOCKADDR_IN6);
                         let ip = std::net::Ipv6Addr::from(s6.sin6_addr.u.Byte);
-                        let ll = ip.segments()[0] & 0xffc0 == 0xfe80;
-                        if n.ipv6.is_empty() || (n.ipv6.starts_with("fe80") && !ll) {
-                            n.ipv6 = if ll { format!("{ip}%{}", s6.Anonymous.sin6_scope_id) } else { ip.to_string() };
+                        let k = v6_rank(&ip, a.PrefixOrigin.0, a.SuffixOrigin.0);
+                        if k > best {
+                            best = k;
+                            let z = s6.Anonymous.sin6_scope_id;
+                            n.ipv6 = if z != 0 { format!("{ip}%{z}") } else { ip.to_string() };
                         }
                     }
                     _ => {}
                 }
-                u = (*u).Next;
             }
-            if x.IfType == 71 {
+            if n.title == "Wi-Fi" {
                 wifi(&mut n);
             }
             out.push(n);
@@ -866,7 +971,8 @@ fn wifi(n: &mut Net) {
             n.ssid = String::from_utf8_lossy(&c.dot11Ssid.ucSSID[..l]).into_owned();
             n.signal = Some(c.wlanSignalQuality);
             n.ctype = match c.dot11PhyType.0 {
-                4 => "802.11a", 5 => "802.11b", 6 => "802.11g", 7 => "802.11n", 8 => "802.11ac", 9 => "802.11ad", 10 => "802.11ax", 11 => "802.11be", _ => "Wi-Fi",
+                0 => "Unknown", 1 => "FHSS", 3 => "Infrared baseband", 4 => "802.11a", 2 | 5 => "802.11b", 6 => "802.11g", 7 => "802.11n", 8 => "802.11ac", 9 => "802.11ad",
+                10 => "802.11ax", 11 => "802.11be", _ => "Vendor specific",
             }
             .into();
             WlanFreeMemory(d);
@@ -928,14 +1034,9 @@ fn enum_gpus() -> Vec<Gpu> {
             let mut s = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_SEGMENT, AdapterLuid: a.AdapterLuid, ..Default::default() };
             s.Anonymous.QuerySegment.SegmentId = i;
             let ok = unsafe { D3DKMTQueryStatistics(&s) } == STATUS_SUCCESS;
-            let (ap, lim) = unsafe { (s.QueryResult.SegmentInformation.Aperture != 0, s.QueryResult.SegmentInformation.CommitLimit) };
-            g.segs.push(!ok || ap);
-            if ok && !ap {
-                g.reserved += lim;
-            }
+            g.segs.push(!ok || unsafe { s.QueryResult.SegmentInformation.Aperture != 0 });
         }
-        g.reserved = 0;
-        let mut count: HashMap<String, u32> = HashMap::new();
+        g.reserved = vram_gap(g.ded_total);
         for i in 0..nodes {
             let mut nm = D3DKMT_NODEMETADATA { NodeOrdinalAndAdapterIndex: i, ..Default::default() };
             let mut name = String::new();
@@ -949,7 +1050,7 @@ fn enum_gpus() -> Vec<Gpu> {
                     4 => "Video Processing".into(),
                     5 => "Scene Assembly".into(),
                     6 => "Copy".into(),
-                    7 => "Overlay".into(),
+                    7 => "Legacy Overlay".into(),
                     8 => "Crypto".into(),
                     9 => "Video Codec".into(),
                     _ => from_wide(&f),
@@ -958,13 +1059,13 @@ fn enum_gpus() -> Vec<Gpu> {
             if name.is_empty() {
                 name = format!("Engine {i}");
             }
-            let c = count.entry(name.clone()).or_default();
-            if *c > 0 {
-                name = format!("{name} {c}");
-            }
-            *c += 1;
-            g.engines.push(Engine { name, ..Default::default() });
+            let mut s = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: a.AdapterLuid, ..Default::default() };
+            s.Anonymous.QueryNode.NodeId = i;
+            let last = unsafe { if D3DKMTQueryStatistics(&s) == STATUS_SUCCESS { s.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 } };
+            g.engines.push(Engine { name, node: i, last, ..Default::default() });
         }
+        order_engines(&mut g.engines);
+        g.engines.iter_mut().for_each(|e| e.last = 0);
         if let Some(c) = &class {
             for s in c.subkeys() {
                 if !s.starts_with('0') {
@@ -988,10 +1089,6 @@ fn enum_gpus() -> Vec<Gpu> {
                         let d12 = k.u32("MaxD3D12FeatureLevel").unwrap_or(0);
                         let d11 = k.u32("MaxD3D11FeatureLevel").unwrap_or(0);
                         g.dx = if d12 != 0 { format!("12 (FL {})", f(d12)) } else if d11 != 0 { format!("11 (FL {})", f(d11)) } else { String::new() };
-                        // Dedicated VRAM as fitted, minus what the OS can use, is firmware-reserved.
-                        if let Some(v) = k.u64("DedicatedVideoMemory") {
-                            g.reserved = (v.next_multiple_of(1 << 30)).saturating_sub(g.ded_total.min(v));
-                        }
                     }
                 }
             }
@@ -999,6 +1096,65 @@ fn enum_gpus() -> Vec<Gpu> {
         out.push(g);
     }
     out
+}
+
+/// What is missing up to the size printed on the box: the next multiple of a
+/// step near a tenth of the memory, 512 MB at most.
+pub fn vram_gap(v: u64) -> u64 {
+    let step = (v / 10).next_power_of_two().min(512 << 20);
+    v.next_multiple_of(step) - v
+}
+
+/// The engines worth a chart come first, each the busiest of its name; further
+/// ones of a name are numbered from 2.
+fn order_engines(v: &mut Vec<Engine>) {
+    for want in ["Video Decode", "Neural", "Video Encode", "Copy", "3D"] {
+        let mut top: Option<usize> = None;
+        for (i, e) in v.iter().enumerate() {
+            if e.name == want && top.is_none_or(|t| e.last > v[t].last) {
+                top = Some(i);
+            }
+        }
+        if let Some(i) = top {
+            let e = v.remove(i);
+            v.insert(0, e);
+        }
+    }
+    let mut seen: HashMap<String, u32> = HashMap::new();
+    for e in v {
+        let c = seen.entry(e.name.clone()).or_default();
+        *c += 1;
+        if *c > 1 {
+            e.name = format!("{} {c}", e.name);
+        }
+    }
+}
+
+/// See `Cpu::virt`.
+fn virt_state() -> u8 {
+    #[cfg(target_arch = "x86_64")]
+    {
+        use std::arch::x86_64::__cpuid;
+        use windows::Win32::System::Threading::*;
+        let has = |f| unsafe { IsProcessorFeaturePresent(f) }.as_bool();
+        let id = __cpuid(1);
+        if id.ecx >> 31 & 1 == 1 {
+            let h = __cpuid(0x4000_0000);
+            let ms = [h.ebx, h.ecx, h.edx] == [0x7263_694d, 0x666f_736f, 0x7648_2074];
+            // Only the root partition may create others.
+            return if ms && __cpuid(0x4000_0003).ebx & 1 == 1 { 2 } else { 1 };
+        }
+        let intel = __cpuid(0).ebx == 0x756e_6547;
+        if if intel { id.ecx >> 5 & 1 } else { __cpuid(0x8000_0001).ecx >> 2 & 1 } == 0 {
+            return 0;
+        }
+        if has(PF_VIRT_FIRMWARE_ENABLED) {
+            return 3;
+        }
+        if has(PF_SECOND_LEVEL_ADDRESS_TRANSLATION) && has(PF_NX_ENABLED) { 5 } else { 6 }
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    3
 }
 
 /// One-off machine facts. Everything here is cheap (<2 ms total).
@@ -1042,16 +1198,17 @@ pub fn statics(p: &mut Perf) {
             }
         }
         c.logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        speed(c);
         for g in 0..GetActiveProcessorGroupCount() {
             for i in 0..GetActiveProcessorCount(g) {
                 c.node_of.push(c.nodes.iter().find(|n| n.1 == g && n.2 >> i & 1 == 1).map_or(0, |n| n.0));
             }
         }
-        #[cfg(target_arch = "x86_64")]
-        {
-            c.hypervisor = std::arch::x86_64::__cpuid(1).ecx >> 31 & 1 == 1;
+        c.virt = virt_state();
+        if c.virt == 2 {
+            // {logical, cores}
+            c.host = sys::<[u32; 2]>(0x87).map(|h| (h[0], h[1])).filter(|h| h.0 > 0 && h.1 > 0);
         }
-        c.virt = c.hypervisor || IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED).as_bool();
         let mut kb = 0u64;
         if GetPhysicallyInstalledSystemMemory(&mut kb).is_ok() {
             p.mem.installed = kb * 1024;
@@ -1066,37 +1223,43 @@ fn smbios(m: &mut Mem) {
     let n = unsafe { GetSystemFirmwareTable(RSMB, 0, None) };
     let mut b = vec![0u8; n as usize];
     unsafe { GetSystemFirmwareTable(RSMB, 0, Some(&mut b)) };
+    let ver = b.get(1..3).map_or((0, 0), |v| (v[0], v[1]));
+    m.speed_unit = if ver >= (3, 1) { "MT/s" } else { "MHz" };
     let mut o = 8;
     while o + 4 <= b.len() {
         let (t, l) = (b[o], b[o + 1] as usize);
         if l < 4 {
             break;
         }
-        if t == 17 && l >= 0x15 && o + l <= b.len() {
+        // Not the read-only kinds, ROM to EPROM
+        if t == 17 && l >= 0x17 && o + l <= b.len() && !(8..=12).contains(&b[o + 0x12]) {
             let s = &b[o..o + l];
-            let w = |i: usize| if i + 2 <= l { u16::from_le_bytes([s[i], s[i + 1]]) as u32 } else { 0 };
-            let mut size = w(0x0c) as u64;
-            size = if size == 0x7fff && l >= 0x20 {
-                (w(0x1c) as u64 | (w(0x1e) as u64) << 16) << 20
-            } else if size & 0x8000 != 0 {
-                (size & 0x7fff) << 10
-            } else {
-                size << 20
-            };
-            // Only sockets on a system-memory array count as slots.
+            let w = |i: usize| u16::from_le_bytes([s[i], s[i + 1]]) as u32;
+            let (mut size, mut sp) = (w(0x0c) as u64, w(0x15));
+            if size == 0xffff || sp == 0 {
+                size = 0;
+            }
+            if size > 0 {
+                let big = if ver >= (2, 7) && l >= 0x22 { w(0x1c) as u64 | (w(0x1e) as u64) << 16 } else { 0 };
+                if ver >= (2, 7) && l >= 0x22 {
+                    sp = w(0x20);
+                }
+                size = if big > 0 { big << 20 } else if size & 0x8000 != 0 { (size & 0x7fff) << 10 } else { size << 20 };
+            }
             m.slots += 1;
-            let sp = if w(0x20) != 0 { w(0x20) } else { w(0x15) };
             m.slot_info.push((size, sp));
             if size > 0 {
                 m.used_slots += 1;
-                m.speed = m.speed.max(sp);
+                m.speed = sp;
                 m.form = match s[0x0e] {
-                    3 => "SIMM", 4 => "SIP", 5 => "Chip", 6 => "DIP", 7 => "ZIP", 8 => "Proprietary Card", 9 => "DIMM", 10 => "TSOP", 11 => "Row of chips", 12 => "RIMM",
-                    13 => "SODIMM", 14 => "SRIMM", 15 => "FB-DIMM", 16 => "Die", 17 => "CAMM", _ => "Unknown",
+                    1 => "Other", 2 => "Unknown", 3 => "SIMM", 4 => "SIP", 5 => "Chip", 6 => "DIP", 7 => "ZIP", 8 => "Proprietary Card", 9 => "DIMM", 10 => "TSOP", 11 => "Row of chips",
+                    12 => "RIMM", 13 => "SODIMM", 14 => "SRIMM", 15 => "FB-DIMM", 16 => "Die", 17 => "CAMM", _ => "",
                 }
                 .into();
                 m.kind = match s[0x12] {
-                    0x18 => "DDR3", 0x1a => "DDR4", 0x1b => "LPDDR", 0x1c => "LPDDR2", 0x1d => "LPDDR3", 0x1e => "LPDDR4", 0x22 => "DDR5", 0x23 => "LPDDR5", _ => "",
+                    1 => "Other", 2 => "Unknown", 3 => "DRAM", 4 => "EDRAM", 5 => "VRAM", 6 => "SRAM", 7 => "RAM", 13 => "CDRAM", 14 => "3DRAM", 15 => "SDRAM", 16 => "SGRAM", 17 => "RDRAM",
+                    18 => "DDR", 19 => "DDR2", 20 => "DDR2 FB-DIMM", 21..=23 => "Reserved", 24 => "DDR3", 25 => "FBD2", 26 => "DDR4", 27 => "LPDDR", 28 => "LPDDR2", 29 => "LPDDR3", 30 => "LPDDR4",
+                    31 => "Logical non-volatile device", 32 => "HBM", 33 => "HBM2", 34 => "DDR5", 35 => "LPDDR5", 36 => "HBM3", _ => "",
                 }
                 .into();
             }

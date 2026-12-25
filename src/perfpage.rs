@@ -48,41 +48,134 @@ struct Info {
     stat: Vec<(&'static str, String)>,
 }
 
+/// Like Task Manager, rounds to one decimal first and then, without decimals, again.
+fn digits(v: f64, one: bool) -> String {
+    let t = format!("{:.1}", v.max(0.0));
+    let (n, d) = t.split_once('.').unwrap();
+    let n: u64 = n.parse().unwrap_or(0);
+    if one { format!("{}.{d}", commas(n)) } else { commas(n + (d >= "5") as u64) }
+}
+/// Megabytes -> megabytes in the unit, unit, one decimal?
+fn mem_unit(m: f64) -> (f64, &'static str, bool) {
+    let (n, u) = match (m + 0.5) as u64 {
+        0..1024 => return (1.0, "MB", m > 0.1 && m < 100.0),
+        1024..0x10_0000 => (1024.0, "GB"),
+        0x10_0000..0x4000_0000 => (1048576.0, "TB"),
+        _ => (1073741824.0, "PB"),
+    };
+    (n, u, m / n < 100.0)
+}
 pub fn gb(v: u64) -> String {
-    format!("{:.1}", v as f64 / 1073741824.0)
+    let g = v as f64 / 1073741824.0;
+    digits(g, g < 100.0)
 }
-fn size(v: u64) -> String {
+pub fn size(v: u64) -> String {
     let m = v as f64 / 1048576.0;
-    if m >= 1024.0 * 1024.0 { format!("{:.1} TB", m / 1048576.0) } else if m >= 1024.0 { format!("{:.1} GB", m / 1024.0) } else { format!("{:.0} MB", m) }
+    let (n, u, one) = mem_unit(m);
+    format!("{} {u}", digits(m / n, one))
 }
-fn cache(v: u64) -> String {
-    if v >= 1 << 20 { format!("{:.1} MB", v as f64 / 1048576.0) } else { format!("{} KB", v >> 10) }
+/// "24.0/31.9 GB"
+pub fn pair(a: u64, b: u64) -> String {
+    let (a, b) = (a as f64 / 1048576.0, b as f64 / 1048576.0);
+    let (n, u, one) = mem_unit(b);
+    format!("{}/{} {u}", digits(a / n, one || a / n < 1.0), digits(b / n, one))
+}
+pub fn cache(v: u64) -> String {
+    if v >> 10 < 1024 { format!("{} KB", v >> 10) } else { size(v >> 10 << 10) }
 }
 fn num(v: f64) -> String {
-    if v < 0.05 { "0".into() } else if v < 100.0 { format!("{v:.1}") } else { format!("{v:.0}") }
+    digits(v, (0.05..100.0).contains(&v))
+}
+pub fn ms(v: f64) -> String {
+    format!("{} ms", digits(v, (0.05..99.95).contains(&v)))
 }
 pub fn bits(v: f64) -> String {
     let (n, u) = bit_unit(v);
     format!("{} {}", num(v / n), u)
 }
 fn bit_unit(v: f64) -> (f64, &'static str) {
-    if v >= 1e9 { (1e9, "Gbps") } else if v >= 1e6 { (1e6, "Mbps") } else { (1e3, "Kbps") }
+    if v > 999_999_999.0 { (1e9, "Gbps") } else if v > 999_999.0 { (1e6, "Mbps") } else { (1e3, "Kbps") }
 }
+/// Disk speeds count in thousands, unlike the chart scale next to them.
 pub fn rate(v: f64) -> String {
-    if v >= 1073741824.0 { format!("{} GB/s", num(v / 1073741824.0)) } else if v >= 1048576.0 { format!("{} MB/s", num(v / 1048576.0)) } else { format!("{} KB/s", num(v / 1024.0)) }
+    let (n, u) = if v > 999_999_999.0 { (1e9, "GB/s") } else if v > 999_999.0 { (1e6, "MB/s") } else { (1e3, "KB/s") };
+    format!("{} {u}", num(v / n))
 }
-/// The exact ladder of chart maxima from Task Manager's string table.
-fn net_scale(m: f32) -> (f32, String) {
-    const L: [f32; 24] = [100e3, 450e3, 500e3, 800e3, 1e6, 3.6e6, 5e6, 7.7e6, 11e6, 17e6, 26e6, 32e6, 50e6, 54e6, 100e6, 113e6, 200e6, 250e6, 300e6, 500e6, 1e9, 2e9, 10e9, 100e9];
-    let v = L.iter().copied().find(|v| m <= *v).unwrap_or(100e9);
-    let (n, u) = bit_unit(v as f64);
-    let x = v as f64 / n;
-    (v, if x.fract() > 0.01 { format!("{x:.1} {u}") } else { format!("{x:.0} {u}") })
+/// Chart maximum, its label, and the labelled line inside the chart as a share of the height.
+type Scale = (f32, &'static str, f32, &'static str);
+const NET: [Scale; 13] = [
+    (100e3, "100 Kbps", 0.0, ""),
+    (500e3, "500 Kbps", 0.9, "450 Kbps"),
+    (1e6, "1 Mbps", 0.8, "800 Kbps"),
+    (5e6, "5 Mbps", 0.75, "3.6 Mbps"),
+    (11e6, "11 Mbps", 0.7, "7.7 Mbps"),
+    (26e6, "26 Mbps", 0.65, "17 Mbps"),
+    (54e6, "54 Mbps", 0.6, "32 Mbps"),
+    (100e6, "100 Mbps", 0.5, "50 Mbps"),
+    (250e6, "250 Mbps", 0.45, "113 Mbps"),
+    (500e6, "500 Mbps", 0.4, "200 Mbps"),
+    (1e9, "1 Gbps", 0.3, "300 Mbps"),
+    (10e9, "10 Gbps", 0.2, "2 Gbps"),
+    (100e9, "100 Gbps", 0.1, "10 Gbps"),
+];
+const K: f32 = 1024.0;
+const DISK: [Scale; 10] = [
+    (100.0 * K, "100 KB/s", 0.0, ""),
+    (500.0 * K, "500 KB/s", 0.9, "450 KB/s"),
+    (K * K, "1 MB/s", 0.8, "800 KB/s"),
+    (10.0 * K * K, "10 MB/s", 0.7, "7 MB/s"),
+    (100.0 * K * K, "100 MB/s", 0.6, "60 MB/s"),
+    (250.0 * K * K, "250 MB/s", 0.5, "125 MB/s"),
+    (500.0 * K * K, "500 MB/s", 0.4, "200 MB/s"),
+    (K * K * K, "1 GB/s", 0.3, "300 MB/s"),
+    (10.0 * K * K * K, "10 GB/s", 0.2, "2 GB/s"),
+    (100.0 * K * K * K, "100 GB/s", 0.1, "10 GB/s"),
+];
+fn pick(t: &[Scale], m: f32) -> &Scale {
+    t.iter().find(|s| m <= s.0).unwrap_or(&t[t.len() - 1])
 }
-fn disk_scale(m: f32) -> (f32, String) {
-    const L: [f32; 17] = [100., 450., 500., 800., 1024., 7168., 10240., 61440., 102400., 128000., 204800., 256000., 307200., 512000., 1048576., 2097152., 10485760.];
-    let v = L.iter().copied().find(|v| m <= *v * 1024.0).unwrap_or(10485760.0);
-    (v * 1024.0, if v >= 1048576.0 { format!("{:.0} GB/s", v / 1048576.0) } else if v >= 1024.0 { format!("{:.0} MB/s", v / 1024.0) } else { format!("{v:.0} KB/s") })
+pub fn net_scale(m: f32) -> (f32, String) {
+    let s = pick(&NET, m);
+    (s.0, s.1.into())
+}
+pub fn disk_scale(m: f32) -> (f32, String) {
+    let s = pick(&DISK, m);
+    (s.0, s.1.into())
+}
+/// The labelled line of the chart `net_scale`/`disk_scale` chose for the same `m`.
+#[allow(dead_code)]
+pub fn net_mark(m: f32) -> Option<(f32, &'static str)> {
+    let s = pick(&NET, m);
+    (s.2 > 0.0).then_some((s.2, s.3))
+}
+#[allow(dead_code)]
+pub fn disk_mark(m: f32) -> Option<(f32, &'static str)> {
+    let s = pick(&DISK, m);
+    (s.2 > 0.0).then_some((s.2, s.3))
+}
+/// Tooltip of "Slots used".
+#[allow(dead_code)]
+pub fn slots_tip(m: &Mem) -> String {
+    let mut t: Vec<String> = m.slot_info.iter().take(9).enumerate().map(|(i, s)| if s.0 == 0 { format!("Slot {}: empty", i + 1) } else { format!("Slot {}: {}, {} {}", i + 1, size(s.0), s.1, m.speed_unit) }).collect();
+    if m.slot_info.len() > 9 {
+        t.push("...".into());
+    }
+    t.join("\n")
+}
+/// Tooltip of the "In use" part of the memory composition.
+#[allow(dead_code)]
+pub fn in_use_tip(m: &Mem) -> String {
+    let mb = |v: f64| digits(v / 1048576.0, false);
+    let (raw, packed) = (m.squeezed.0 as f64, m.squeezed.1 as f64);
+    let c = m.compressed as f64;
+    let held = if raw > packed && packed > 0.0 { c * raw / packed } else { c };
+    format!(
+        "In use ({} MB)\nMemory used by processes, drivers, or the operating system\n\nIn use compressed ({} MB)\nCompressed memory stores an estimated {} MB of data, saving the system {} MB of memory",
+        mb(m.in_use as f64),
+        mb(c),
+        mb(held),
+        mb(held - c)
+    )
 }
 pub fn span(st: &Settings) -> &'static str {
     ["30 seconds", "60 seconds", "4 minutes", "Paused"][st.speed.min(3) as usize]
@@ -550,12 +643,26 @@ impl PerfUi {
     /// Text put on the clipboard by Copy.
     pub fn report(&self, p: &Perf, st: &Settings) -> String {
         let i = info(p, &self.sel, st);
-        let mut s = format!("{}\r\n\r\n\t{}\r\n\r\n", i.title, i.name);
-        for (l, v) in &i.stat {
-            s += &format!("\t{l}\t{v}\r\n");
+        let mut s = format!("{}\r\n\r\n", i.title);
+        if !i.name.is_empty() {
+            s += &format!("\t{}\r\n\r\n", i.name);
         }
-        s += "\r\n";
-        for (l, v, _) in i.dynamic.iter().flatten() {
+        for (l, v) in i.stat.iter().filter(|x| x.0 != "Signal strength:") {
+            let base = p.disks.iter().find(|d| self.sel == Res::Disk(d.index) && *l == "Type:");
+            s += &format!("\t{l}\t{}\r\n", base.map_or(v.as_str(), |d| d.base));
+        }
+        if !matches!(self.sel, Res::Net(_)) {
+            s += "\r\n";
+        }
+        // Not the order on screen
+        let order: &[&str] = match self.sel {
+            Res::Cpu => &["Utilization", "Speed", "Up time", "Processes", "Threads", "Handles"],
+            Res::Mem => &["Available", "Cached", "Committed", "Paged pool", "Non-paged pool", "In use (Compressed)"],
+            Res::Disk(_) => &["Read speed", "Write speed", "Active time", "Average response time"],
+            Res::Net(_) => &["Receive", "Send"],
+            Res::Gpu(_) => &["Utilization", "Dedicated GPU memory", "Dedicated memory", "Shared GPU memory", "Shared memory", "GPU Memory", "Total memory"],
+        };
+        for (l, v, _) in order.iter().filter_map(|o| i.dynamic.iter().flatten().find(|d| d.0 == *o)) {
             s += &format!("\t{l}\t{v}\r\n");
         }
         s
@@ -587,8 +694,11 @@ fn grid_cols(n: i32, aspect: f32) -> i32 {
 
 fn side_text(p: &Perf, r: &Res) -> (String, Vec<String>) {
     match r {
-        Res::Cpu => ("CPU".into(), vec![format!("{:.0}%  {:.2} GHz", p.cpu.util, p.cpu.ghz)]),
-        Res::Mem => ("Memory".into(), vec![format!("{}/{} GB ({:.0}%)", gb(p.mem.in_use), gb(p.mem.total), p.mem.in_use as f64 / p.mem.total.max(1) as f64 * 100.0)]),
+        Res::Cpu => ("CPU".into(), vec![format!("{:.0}% {:.2} GHz", p.cpu.util, p.cpu.ghz)]),
+        Res::Mem => ("Memory".into(), {
+            let gb = |v: u64| (v as f64 / 1073741824.0 * 10.0).round();
+            vec![format!("{} ({:.0}%)", pair(p.mem.used, p.mem.total), gb(p.mem.used) / gb(p.mem.total).max(1.0) * 100.0)]
+        }),
         Res::Disk(i) => p.disks.iter().find(|d| d.index == *i).map_or(Default::default(), |d| (d.title(), vec![d.kind.clone(), format!("{:.0}%", d.active)])),
         Res::Net(l) => p.nets.iter().find(|n| n.luid == *l).map_or(Default::default(), |n| {
             let (u, s) = bit_unit(n.send.max(n.recv));
@@ -613,35 +723,49 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
                     vec![("Processes", c.procs.to_string(), 0), ("Threads", c.threads.to_string(), 0), ("Handles", c.handles.to_string(), 0)],
                     vec![("Up time", format!("{}:{:02}:{:02}:{:02}", t / 86400, t / 3600 % 24, t / 60 % 60, t % 60), 0)],
                 ],
-                stat: vec![
-                    ("Base speed:", format!("{:.2} GHz", c.base_ghz)),
-                    ("Sockets:", c.sockets.to_string()),
-                    ("Cores:", c.cores.to_string()),
-                    ("Logical processors:", c.logical.to_string()),
-                    ("Virtualization:", if c.virt { "Enabled" } else { "Disabled" }.into()),
-                    ("L1 cache:", cache(c.l1)),
-                    ("L2 cache:", cache(c.l2)),
-                    ("L3 cache:", cache(c.l3)),
-                ],
+                stat: {
+                    let guest = c.virt == 1;
+                    let mut v = vec![("Base speed:", format!("{:.2} GHz", c.base_ghz)), ("Sockets:", c.sockets.to_string())];
+                    if guest {
+                        v.push(("Virtual processors:", c.logical.to_string()));
+                        v.push(("Virtual machine:", "Yes".into()));
+                        v.push(("L1 cache:", "N/A".into()));
+                    } else {
+                        let (logical, cores) = c.host.unwrap_or((c.logical, c.cores));
+                        v.push(("Cores:", cores.to_string()));
+                        v.push(("Logical processors:", logical.to_string()));
+                        if logical > c.logical {
+                            v.push(("Host logical processors:", c.logical.to_string()));
+                        }
+                        v.push(("Virtualization:", ["Not capable", "", "Enabled", "Enabled", "Disabled", "Disabled", "Disabled"][c.virt.min(6) as usize].into()));
+                        if c.virt >= 5 {
+                            v.push(("Hyper-V support:", if c.virt == 5 { "Yes" } else { "No" }.into()));
+                        }
+                        v.extend([("L1 cache:", c.l1), ("L2 cache:", c.l2), ("L3 cache:", c.l3)].into_iter().filter(|x| x.0 == "L1 cache:" || x.1 > 0).map(|x| (x.0, cache(x.1))));
+                    }
+                    v
+                },
             }
         }
         Res::Mem => {
             let m = &p.mem;
             let mut stat = vec![];
             if m.speed > 0 {
-                stat.push(("Speed:", format!("{} MT/s", m.speed)));
+                stat.push(("Speed:", format!("{} {}", m.speed, m.speed_unit)));
             }
-            if m.slots > 0 {
+            if m.used_slots > 0 {
                 stat.push(("Slots used:", format!("{} of {}", m.used_slots, m.slots)));
+            }
+            if !m.form.is_empty() {
                 stat.push(("Form factor:", m.form.clone()));
             }
-            stat.push(("Hardware reserved:", format!("{:.1} MB", m.installed.saturating_sub(m.total) as f64 / 1048576.0)));
+            stat.push(("Hardware reserved:", size(m.installed.saturating_sub(m.total))));
             Info {
                 title: "Memory".into(),
-                name: format!("{} {}", size(if m.installed > 0 { m.installed } else { m.total }), m.kind).trim().into(),
+                name: format!("{} {}", size(m.installed.max(m.total)), m.kind).trim().into(),
                 dynamic: vec![
                     vec![("In use (Compressed)", format!("{} ({})", size(m.in_use), size(m.compressed)), 0), ("Available", size(m.avail), 0)],
-                    vec![("Committed", format!("{}/{} GB", gb(m.commit), gb(m.commit_limit)), 0), ("Cached", size(m.standby + m.modified), 0)],
+                    vec![("Committed", pair(m.commit, m.commit_limit), 0), ("Cached", size(m.standby + m.modified), 0)],
                     vec![("Paged pool", size(m.paged), 0), ("Non-paged pool", size(m.nonpaged), 0)],
                 ],
                 stat,
@@ -654,7 +778,7 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
                 title: d.title(),
                 name: d.model.clone(),
                 dynamic: vec![
-                    vec![("Active time", format!("{:.0}%", d.active), 0), ("Average response time", format!("{} ms", num(d.resp as f64)), 0)],
+                    vec![("Active time", format!("{:.0}%", d.active), 0), ("Average response time", ms(d.resp as f64), 0)],
                     vec![("Read speed", rate(d.read), 1), ("Write speed", rate(d.write), 2)],
                 ],
                 stat: vec![("Capacity:", whole(d.capacity)), ("Formatted:", whole(d.formatted)), ("System disk:", yn(d.system)), ("Page file:", yn(d.pagefile)), ("Type:", d.kind.clone())],
@@ -666,12 +790,17 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
             if !n.ssid.is_empty() {
                 stat.push(("SSID:", n.ssid.clone()));
             }
-            if !n.dns.is_empty() {
+            if n.title == "Bluetooth" {
+                stat.push(("Device name:", "Generic Bluetooth Adapter".into()));
+            } else if !n.dns.is_empty() {
                 stat.push(("DNS name:", n.dns.clone()));
             }
             stat.push(("Connection type:", n.ctype.clone()));
-            stat.push(("IPv4 address:", n.ipv4.clone()));
-            stat.push(("IPv6 address:", n.ipv6.clone()));
+            for (l, v) in [("IPv4 address:", &n.ipv4), ("IPv6 address:", &n.ipv6)] {
+                if !v.is_empty() {
+                    stat.push((l, v.clone()));
+                }
+            }
             if let Some(s) = n.signal {
                 stat.push(("Signal strength:", format!("{s}%")));
             }
@@ -679,15 +808,22 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
         }
         Res::Gpu(l) => {
             let g = p.gpus.iter().find(|g| g.luid == *l).cloned().unwrap_or_default();
-            let of = |a: u64, b: u64| format!("{}/{} GB", gb(a), gb(b));
-            let mut d = vec![vec![("Utilization", format!("{:.0}%", g.util), 0)]];
+            // Two columns: utilization over all memory, then the kinds of memory over the temperature.
+            let mut right = Vec::new();
             if g.ded_total > 0 {
-                d[0].push((if g.npu { "Dedicated memory" } else { "Dedicated GPU memory" }, of(g.ded, g.ded_total), 0));
+                right.push((if g.npu { "Dedicated memory" } else { "Dedicated GPU memory" }, pair(g.ded, g.ded_total), 0));
             }
-            d.push(vec![(if g.npu { "Total memory" } else { "GPU Memory" }, of(g.ded + g.shared, g.ded_total + g.shared_total), 0), (if g.npu { "Shared memory" } else { "Shared GPU memory" }, of(g.shared, g.shared_total), 0)]);
+            if g.shared_total > 0 {
+                right.push((if g.npu { "Shared memory" } else { "Shared GPU memory" }, pair(g.shared, g.shared_total), 0));
+            }
             if let Some(t) = g.temp {
-                d.push(vec![(if g.npu { "Temperature" } else { "GPU Temperature" }, format!("{t} °C"), 0)]);
+                right.push(("Temperature", format!("{t} °C"), 0));
             }
+            let mut left = vec![("Utilization", format!("{:.0}%", g.util), 0)];
+            if g.ded_total + g.shared_total > 0 {
+                left.push((if g.npu { "Total memory" } else { "GPU Memory" }, pair(g.ded + g.shared, g.ded_total + g.shared_total), 0));
+            }
+            let d = (0..left.len().max(right.len())).map(|i| [left.get(i).cloned().unwrap_or(("", String::new(), 0))].into_iter().chain(right.get(i).cloned()).collect()).collect();
             let mut stat = vec![("Driver version:", g.driver.clone()), ("Driver date:", g.date.clone()), ("DirectX version:", g.dx.clone()), ("Physical location:", g.location.clone())];
             if g.reserved > 0 {
                 stat.push(("Hardware reserved memory:", size(g.reserved)));
@@ -696,7 +832,7 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
         }
     }
 }
+/// Disks lose the part megabyte first.
 fn whole(v: u64) -> String {
-    let g = v as f64 / 1073741824.0;
-    if g >= 1000.0 { format!("{:.1} TB", g / 1024.0) } else { format!("{g:.0} GB") }
+    size(v >> 20 << 20)
 }
