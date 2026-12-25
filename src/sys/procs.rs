@@ -11,7 +11,7 @@ use windows::Win32::System::Threading::*;
 pub const PID_INTERRUPTS: u32 = u32::MAX;
 pub const PID_TRANSIENT: u32 = u32::MAX - 1;
 
-#[derive(Default, Debug, Clone)]
+#[derive(Default, Debug, Clone, PartialEq)]
 pub struct FileInfo {
     pub desc: String,
     pub company: String,
@@ -267,6 +267,7 @@ struct Entry {
     ws: u64,
     faults: u32,
     seen: u32,
+    throttled: Option<bool>,
 }
 
 fn open_process(pid: u32, a: PROCESS_ACCESS_RIGHTS) -> windows::core::Result<Handle> {
@@ -344,7 +345,8 @@ impl Sampler {
     }
 
     /// `busy`/`intr`: fraction (0..1) of total CPU that was non-idle / DPC+ISR.
-    pub fn sample(&mut self, busy: f64, intr: f64) -> Vec<Proc> {
+    /// `keep` the big buffer for the next call.
+    pub fn sample(&mut self, busy: f64, intr: f64, keep: bool) -> Vec<Proc> {
         self.tick = self.tick.wrapping_add(1);
         let now = std::time::Instant::now();
         let dt = (now - self.last).as_secs_f64().max(0.001);
@@ -412,7 +414,7 @@ impl Sampler {
                     None if pid > 4 => st.open(PROCESS_QUERY_LIMITED_INFORMATION).ok(),
                     None => None,
                 };
-                self.entries.insert(pid, Entry { st, h, cpu: 0, cycles: 0, disk: 0, net: 0, ws: 0, faults: 0, seen: 0 });
+                self.entries.insert(pid, Entry { st, h, cpu: 0, cycles: 0, disk: 0, net: 0, ws: 0, faults: 0, seen: 0, throttled: None });
             }
             let e = self.entries.get_mut(&pid).unwrap();
             e.seen = self.tick;
@@ -432,8 +434,10 @@ impl Sampler {
             } else {
                 (i.io[3] + i.io[4]) as u64
             };
-            let (mut net, mut throttled) = (0, None);
-            if let Some(h) = &e.h {
+            let (mut net, mut throttled) = (e.net, e.throttled);
+            // What has not run since has no traffic either; others may throttle it, though.
+            let ran = fresh || i.cycles != e.cycles;
+            if let Some(h) = e.h.as_ref().filter(|_| ran || (pid / 4 + self.tick) % 4 == 0) {
                 if let Some(v) = proc_info::<EnergyValues>(h.0, 76) {
                     net = v.net_bytes + v.mbb_bytes;
                 }
@@ -489,11 +493,14 @@ impl Sampler {
                 job: if full && (i.next as usize) >= th + n * tsz + 356 { unsafe { *(p.add(th + n * tsz + 352) as *const u32) } } else { 0 },
                 st: e.st.clone(),
             });
-            (e.cpu, e.cycles, e.disk, e.net, e.ws, e.faults) = (cpu, i.cycles, disk, net, ws, i.faults);
+            (e.cpu, e.cycles, e.disk, e.net, e.ws, e.faults, e.throttled) = (cpu, i.cycles, disk, net, ws, i.faults, throttled);
             if i.next == 0 {
                 break;
             }
             p = unsafe { p.add(i.next as usize) };
+        }
+        if !keep {
+            self.buf = SysBuf::new();
         }
         let t = self.tick;
         self.entries.retain(|_, e| e.seen == t);

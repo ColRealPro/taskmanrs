@@ -28,8 +28,8 @@ pub struct AppWin {
     pub hung: bool,
 }
 pub struct Snap {
-    pub procs: Vec<Proc>,
-    pub wins: Vec<AppWin>,
+    pub procs: Arc<Vec<Proc>>,
+    pub wins: Arc<Vec<AppWin>>,
     pub services: Arc<Vec<Service>>,
     pub sessions: Arc<Vec<Session>>,
     pub perf: Perf,
@@ -47,6 +47,10 @@ pub struct Engine {
     kick: Mutex<u32>,
     cv: Condvar,
     pub need_users: AtomicBool,
+    /// Processes are on screen; listing them is most of the work of a sample.
+    pub need_procs: AtomicBool,
+    /// The next early sample is for the lists only.
+    peek: AtomicBool,
     /// The first processes have their names, as far as they were known before.
     pub named: AtomicBool,
     jobs: Mutex<Vec<Box<dyn FnOnce(&mut crate::app::App) + Send>>>,
@@ -62,6 +66,8 @@ pub fn start(interval: u32, icon_px: i32) -> Arc<Engine> {
         kick: Mutex::new(0),
         cv: Condvar::new(),
         need_users: AtomicBool::new(false),
+        need_procs: AtomicBool::new(true),
+        peek: AtomicBool::new(false),
         named: AtomicBool::new(false),
         jobs: Mutex::new(Vec::new()),
     });
@@ -91,6 +97,11 @@ impl Engine {
     pub fn set_interval(&self, ms: u32) {
         self.interval.store(ms, Relaxed);
         self.cv.notify_all();
+    }
+    /// New lists right away, without a point of its own in the graphs.
+    pub fn peek(&self) {
+        self.peek.store(true, Relaxed);
+        self.refresh();
     }
     pub fn refresh(&self) {
         *self.kick.lock().unwrap() += 1;
@@ -133,39 +144,64 @@ impl Engine {
         let mut services = Arc::new(Vec::new());
         let mut sessions = Arc::new(Vec::new());
         let mut known: HashSet<(u32, i64)> = HashSet::new();
+        let mut listed = Arc::new(Vec::new());
+        let mut wins = Arc::new(Vec::new());
+        // Processor time since the last listing: busy and interrupts, times seconds, and seconds.
+        let (mut since, mut then, mut away) = ([0.0; 3], Instant::now(), 0u32);
+        let (mut full, mut soon) = (Instant::now(), false);
         let mut n = 0u32;
         loop {
             let t0 = Instant::now();
             let kick0 = *self.kick.lock().unwrap();
-            let (busy, intr) = ps.cpu(&mut perf);
-            let mut v = procs.sample(busy, intr);
-            if n == 0 {
-                crate::mark("  processes");
+            let iv = self.interval.load(Relaxed) as u64;
+            let part = (self.peek.swap(false, Relaxed) || soon) && n > 2 && (iv == 0 || t0 - full < Duration::from_millis(iv - iv / 10));
+            if !part {
+                full = t0;
             }
-            ps.mem(&mut perf);
-            (perf.cpu.threads, perf.cpu.handles) = v.iter().fold((0, 0), |a, p| (a.0 + p.threads, a.1 + p.handles));
-            let fresh: Vec<_> = v.iter().filter(|p| !p.pseudo() && !known.contains(&(p.pid, p.st.create))).map(|p| p.st.clone()).collect();
-            if known.len() > v.len() + 512 {
-                known = v.iter().map(|p| (p.pid, p.st.create)).collect();
+            let (busy, intr) = ps.cpu(&mut perf, !part);
+            let dt = (t0 - then).as_secs_f64();
+            then = t0;
+            since = [since[0] + busy * dt, since[1] + intr * dt, since[2] + dt];
+            if !part {
+                ps.mem(&mut perf);
             }
-            known.extend(fresh.iter().map(|s| (s.pid, s.create)));
-            if !fresh.is_empty() {
-                let _ = meta.send(fresh);
+            // The rest of the time a look every ten seconds keeps names ready.
+            let need = self.need_procs.load(Relaxed);
+            // Rates over the time away are followed quickly by current ones.
+            soon = need && away > 0;
+            let list = need || away % 10 == 9 || n == 0;
+            away = if need { 0 } else { away + 1 };
+            if list {
+                let v = procs.sample(since[0] / since[2].max(1e-9), since[1] / since[2].max(1e-9), need);
+                since = [0.0; 3];
+                (perf.cpu.threads, perf.cpu.handles) = v.iter().fold((0, 0), |a, p| (a.0 + p.threads, a.1 + p.handles));
+                let fresh: Vec<_> = v.iter().filter(|p| !p.pseudo() && !known.contains(&(p.pid, p.st.create))).map(|p| p.st.clone()).collect();
+                if known.len() > v.len() + 512 {
+                    known = v.iter().map(|p| (p.pid, p.st.create)).collect();
+                }
+                known.extend(fresh.iter().map(|s| (s.pid, s.create)));
+                if !fresh.is_empty() {
+                    let _ = meta.send(fresh);
+                }
+                wins = Arc::new(app_windows());
+                perf.all = v.iter().fold((0.0, 0.0, 0.0), |a, p| (a.0 + p.mem as f64, a.1 + p.disk, a.2 + p.net));
+                listed = Arc::new(v);
             }
-            let wins = app_windows();
-            perf.all = v.iter().fold((0.0, 0.0, 0.0), |a, p| (a.0 + p.mem as f64, a.1 + p.disk, a.2 + p.net));
             if n == 0 {
                 // Names and memory are ready long before GPU/disk/adapter discovery.
                 if let Some(Ok((s, l))) = early.take().map(|t| t.join()) {
                     svc = s;
                     services = Arc::new(l);
                 }
-                self.publish(Snap { procs: v.clone(), wins: wins.clone(), services: services.clone(), sessions: sessions.clone(), perf: perf.clone(), rates: false });
+                self.publish(Snap { procs: listed.clone(), wins: wins.clone(), services: services.clone(), sessions: sessions.clone(), perf: perf.clone(), rates: false });
             }
-            let gpu = ps.rest(&mut perf);
-            for p in &mut v {
-                if let Some(g) = gpu.get(&p.pid) {
-                    (p.gpu, p.gpu_engine, p.gpu_ded, p.gpu_sys) = (g.util, g.engine, g.ded, g.shared);
+            let gpu = if part { list.then(|| ps.gpu_procs(&perf)) } else { ps.rest(&mut perf, list) };
+            if let Some(gpu) = gpu {
+                // Shared with the window only after the first sample.
+                for p in Arc::make_mut(&mut listed) {
+                    if let Some(g) = gpu.get(&p.pid) {
+                        (p.gpu, p.gpu_engine, p.gpu_ded, p.gpu_sys) = (g.util, g.engine, g.ded, g.shared);
+                    }
                 }
             }
             if n % 3 == 1 || kick0 != 0 {
@@ -180,21 +216,26 @@ impl Engine {
                     sessions = Arc::new(l);
                 }
             }
-            perf.ticks += 1;
+            perf.ticks += !part as u32;
             if n > 0 {
-                self.publish(Snap { procs: v, wins, services: services.clone(), sessions: sessions.clone(), perf: perf.clone(), rates: true });
+                self.publish(Snap { procs: listed.clone(), wins: wins.clone(), services: services.clone(), sessions: sessions.clone(), perf: perf.clone(), rates: true });
             }
             n += 1;
             let mut k = self.kick.lock().unwrap();
             while *k == kick0 {
                 let iv = if n <= 2 { 250 * n } else { self.interval.load(Relaxed) };
-                let gone = t0.elapsed();
-                if iv != 0 {
-                    let want = Duration::from_millis(iv as u64);
-                    if gone >= want {
+                // The graphs keep their pace whatever comes in between.
+                let mut due = (iv != 0).then(|| full + Duration::from_millis(iv as u64));
+                if soon {
+                    let d = t0 + Duration::from_millis(250);
+                    due = Some(due.map_or(d, |x| x.min(d)));
+                }
+                if let Some(due) = due {
+                    let left = due.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
                         break;
                     }
-                    k = self.cv.wait_timeout(k, want - gone).unwrap().0;
+                    k = self.cv.wait_timeout(k, left).unwrap().0;
                 } else {
                     k = self.cv.wait(k).unwrap();
                 }
@@ -253,12 +294,15 @@ impl Engine {
                     apps.get(&s.path).map(|a| s.app.set(a.clone()));
                 }
                 self.named.store(true, Relaxed);
-                self.post(WM_META);
+                // A few new processes are shown once, when all is known.
+                if batch.len() > 50 {
+                    self.post(WM_META);
+                }
             };
             tell(&names, &pics, &apps);
             let todo: Vec<&Arc<Static>> = all.iter().filter(|s| !names.contains_key(&s.path)).copied().collect();
             if files.is_some() {
-                crate::mark(&format!("known names and icons: {} of {}", all.len() - todo.len(), all.len()));
+                crate::mark(&format!("known names and icons: {} of {}, new {:?}", all.len() - todo.len(), all.len(), todo.iter().take(4).map(|s| (&s.path, crate::sys::cache::stamp(&s.path))).collect::<Vec<_>>()));
             }
             if !todo.is_empty() {
                 let got = spread(&todo, |s| {

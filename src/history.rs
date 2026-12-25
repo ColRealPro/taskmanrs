@@ -294,23 +294,30 @@ impl Past {
     fn parse(s: &str, reset: i64) -> Option<Past> {
         let mut l = s.lines();
         let h: Vec<i64> = l.next()?.split('\t').map_while(|v| v.parse().ok()).collect();
-        let &[1, r, have, until] = &h[..] else { return None };
+        let &[2, r, have, until] = &h[..] else { return None };
         if r != reset || until > now() {
             return None;
         }
         let mut p = Past { have: have as u32, until, sums: HashMap::new() };
         for l in l {
-            let f: Vec<&str> = l.split('\t').collect();
-            let &[day, kind, name, ..] = &f[..] else { return None };
-            let v: Vec<u64> = f[3..].iter().map_while(|v| v.parse().ok()).collect();
-            p.sums.insert((day.parse().ok()?, kind.parse().ok()?, name.into()), v.try_into().ok()?);
+            let mut f = l.split('\t');
+            let (kind, name) = (f.next()?.parse().ok()?, f.next()?);
+            for d in f {
+                let v: Vec<i64> = d.split(' ').map_while(|v| v.parse().ok()).collect();
+                let &[day, a, b, c, d, e] = &v[..] else { return None };
+                p.sums.insert((day, kind, name.into()), [a, b, c, d, e].map(|v| v as u64));
+            }
         }
         Some(p)
     }
     fn text(&self, reset: i64) -> String {
-        let mut o = format!("1\t{reset}\t{}\t{}\n", self.have, self.until);
+        let mut o = format!("2\t{reset}\t{}\t{}\n", self.have, self.until);
+        let mut apps: HashMap<(u32, &str), String> = HashMap::new();
         for ((d, k, n), v) in self.sums.iter().filter(|x| x.1.iter().any(|v| *v != 0)) {
-            o += &format!("{d}\t{k}\t{n}\t{}\t{}\t{}\t{}\t{}\n", v[0], v[1], v[2], v[3], v[4]);
+            *apps.entry((*k, n)).or_default() += &format!("\t{d} {} {} {} {} {}", v[0], v[1], v[2], v[3], v[4]);
+        }
+        for ((k, n), days) in apps {
+            o += &format!("{k}\t{n}{days}\n");
         }
         o
     }
@@ -354,7 +361,7 @@ mod tests {
         let q = Past::parse(&p.text(7), 7).unwrap();
         assert_eq!((q.have, q.until, q.sums.len(), q.sums[&(9, 2, "a b_c".to_string())]), (3, 5, 1, [1, 2, 3, 4, 5]));
         // Another reset time, and a cut file.
-        assert!(Past::parse(&p.text(7), 8).is_none() && Past::parse(p.text(7).trim_end().trim_end_matches("\t5"), 7).is_none());
+        assert!(Past::parse(&p.text(7), 8).is_none() && Past::parse(p.text(7).trim_end().trim_end_matches(" 5"), 7).is_none());
     }
     #[test]
     fn times_convert_both_ways() {

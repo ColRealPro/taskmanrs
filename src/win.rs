@@ -62,6 +62,7 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         a.resize(w, h);
         a.inv();
     }
+    a.watch();
     let modal = std::mem::take(&mut a.modal);
     let h = a.hwnd;
     let anim = a.needs_tick() || a.text_focus();

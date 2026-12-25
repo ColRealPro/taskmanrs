@@ -329,7 +329,7 @@ impl Model {
         let ps = &s.procs;
         let by: HashMap<u32, usize> = ps.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         let mut wins: HashMap<usize, Vec<&AppWin>> = HashMap::new();
-        for w in &s.wins {
+        for w in s.wins.iter() {
             if let Some(i) = by.get(&w.pid) {
                 wins.entry(*i).or_default().push(w);
             }

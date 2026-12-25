@@ -1,4 +1,5 @@
 //! Exercises the real system calls against processes these tests start themselves.
+use std::sync::Arc;
 use crate::sys::procs::*;
 use crate::sys::*;
 use std::os::windows::process::CommandExt;
@@ -21,7 +22,7 @@ impl Drop for Sleeper {
     }
 }
 fn find(pid: u32) -> Option<Proc> {
-    Sampler::new().sample(0.0, 0.0).into_iter().find(|p| p.pid == pid)
+    Sampler::new().sample(0.0, 0.0, false).into_iter().find(|p| p.pid == pid)
 }
 
 #[test]
@@ -105,7 +106,7 @@ fn startup_entry_round_trip() {
     let _c = Clean;
     let cmd: Vec<u8> = wide("\"C:\\Windows\\System32\\PING.EXE\" 127.0.0.1").iter().flat_map(|c| c.to_le_bytes()).collect();
     Key::create(HKEY_CURRENT_USER, RUN).unwrap().set(NAME, REG_SZ, &cmd).unwrap();
-    let get = || startup::list().into_iter().find(|i| i.command.contains("PING.EXE\" 127.0.0.1")).expect("listed");
+    let get = || startup::list(16).0.into_iter().find(|i| i.command.contains("PING.EXE\" 127.0.0.1")).expect("listed");
     assert!(get().enabled);
     startup::set_enabled(&get(), false).unwrap();
     assert!(!get().enabled && get().disabled_time > 0);
@@ -122,9 +123,9 @@ fn services_sessions_and_performance() {
     perf::statics(&mut p);
     let mut s = perf::PerfSampler::new();
     for _ in 0..3 {
-        s.cpu(&mut p);
+        s.cpu(&mut p, true);
         s.mem(&mut p);
-        s.rest(&mut p);
+        s.rest(&mut p, true);
         std::thread::sleep(std::time::Duration::from_millis(150));
     }
     assert!(p.cpu.util >= 0.0 && p.cpu.util <= 100.0 && p.cpu.procs > 10);
@@ -377,4 +378,30 @@ fn menus_draw_in_both_themes() {
             std::fs::write(format!("{d}/menu_{}.bmp", if dark { "dark" } else { "light" }), b).unwrap();
         }
     }
+}
+/// Leaving the lists stops the listing; coming back lists at once and leaves the graphs alone.
+#[test]
+fn lists_rest_while_unseen() {
+    use std::sync::atomic::Ordering::Relaxed;
+    use std::time::{Duration, Instant};
+    let e = crate::engine::start(1000, 16);
+    let next = |ms: u64| {
+        let t = Instant::now();
+        while t.elapsed() < Duration::from_millis(ms) {
+            if let Some(s) = e.snap.lock().unwrap().take() {
+                return Some(s);
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        None
+    };
+    while next(3000).expect("samples").perf.ticks < 3 {}
+    e.need_procs.store(false, Relaxed);
+    let a = next(3000).unwrap();
+    let b = next(3000).unwrap();
+    assert!(Arc::ptr_eq(&a.procs, &b.procs) && b.perf.ticks == a.perf.ticks + 1);
+    e.need_procs.store(true, Relaxed);
+    e.peek();
+    let c = next(600).expect("at once");
+    assert!(!Arc::ptr_eq(&b.procs, &c.procs) && c.perf.ticks == b.perf.ticks);
 }

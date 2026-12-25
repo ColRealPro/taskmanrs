@@ -17,14 +17,15 @@ pub struct Tray {
     hwnd: HWND,
     level: i32,
     tip: String,
-    icon: HICON,
+    /// One per step, made when first shown.
+    icons: [HICON; 12],
 }
 impl Tray {
     fn data(&self) -> NOTIFYICONDATAW {
         NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: self.hwnd, uID: 1, ..Default::default() }
     }
     pub fn new(hwnd: HWND) -> Tray {
-        Tray { hwnd, level: -1, tip: String::new(), icon: HICON::default() }
+        Tray { hwnd, level: -1, tip: String::new(), icons: [HICON::default(); 12] }
     }
     pub fn update(&mut self, p: &Perf, _th: &Theme) {
         let first = self.level < 0;
@@ -37,26 +38,22 @@ impl Tray {
         if !first && lvl == self.level && tip == self.tip {
             return;
         }
-        let old = self.icon;
-        let new_icon = lvl != self.level;
-        if new_icon {
-            self.icon = Self::draw(px, lvl);
+        let icon = &mut self.icons[lvl as usize];
+        if icon.is_invalid() {
+            *icon = Self::draw(px, lvl);
         }
         self.level = lvl;
         self.tip = tip;
         let mut d = self.data();
         d.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
         d.uCallbackMessage = WM_TRAY;
-        d.hIcon = self.icon;
+        d.hIcon = self.icons[lvl as usize];
         for (a, b) in d.szTip.iter_mut().take(127).zip(self.tip.encode_utf16()) {
             *a = b;
         }
         unsafe {
             if first || !Shell_NotifyIconW(NIM_MODIFY, &d).as_bool() {
                 let _ = Shell_NotifyIconW(NIM_ADD, &d);
-            }
-            if new_icon && !old.is_invalid() {
-                let _ = DestroyIcon(old);
             }
         }
     }
@@ -73,7 +70,9 @@ impl Drop for Tray {
     fn drop(&mut self) {
         unsafe {
             let _ = Shell_NotifyIconW(NIM_DELETE, &self.data());
-            let _ = DestroyIcon(self.icon);
+            for i in self.icons.iter().filter(|i| !i.is_invalid()) {
+                let _ = DestroyIcon(*i);
+            }
         }
     }
 }

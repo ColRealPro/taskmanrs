@@ -337,6 +337,7 @@ struct DiskPerf {
 pub struct PerfSampler {
     prev: Vec<CpuTimes>,
     last: Instant,
+    last_procs: Instant,
     disks: HashMap<u32, DiskIo>,
     engines: Option<Counter>,
     gmem: Option<(Counter, Counter)>,
@@ -366,6 +367,7 @@ impl PerfSampler {
         PerfSampler {
             prev: Vec::new(),
             last: Instant::now(),
+            last_procs: Instant::now(),
             disks: HashMap::new(),
             engines: None,
             gmem: None,
@@ -391,7 +393,8 @@ impl PerfSampler {
     }
 
     /// Fast part: CPU utilisation. Returns (busy, interrupt) as 0..1 of all CPUs.
-    pub fn cpu(&mut self, p: &mut Perf) -> (f64, f64) {
+    /// Between two points of the graphs nothing is `show`n.
+    pub fn cpu(&mut self, p: &mut Perf, show: bool) -> (f64, f64) {
         let now = self.cpu_times();
         let first = self.prev.len() != now.len();
         if first {
@@ -405,7 +408,7 @@ impl PerfSampler {
         for (i, (a, b)) in self.prev.iter().zip(&now).enumerate() {
             let tot = ((b.kernel - a.kernel) + (b.user - a.user)) as f64;
             if tot <= 0.0 {
-                if !first {
+                if !first && show {
                     c.per[i].0.push(0.0);
                     c.per[i].1.push(0.0);
                 }
@@ -417,12 +420,15 @@ impl PerfSampler {
             busy += bu;
             kern += ke;
             intr += (b.dpc - a.dpc + b.isr - a.isr) as f64;
+            if !show {
+                continue;
+            }
             c.per[i].0.push((bu / tot).clamp(0.0, 1.0) as f32 * 100.0);
             c.per[i].1.push((ke / tot).clamp(0.0, 1.0) as f32 * 100.0);
         }
         let [busy, kern, intr] = [busy, kern, intr].map(|v| if all > 0.0 { f64::clamp(v / all, 0.0, 1.0) } else { 0.0 });
         self.prev = now;
-        if !first {
+        if !first && show {
             c.util = busy as f32 * 100.0;
             c.kernel = kern as f32 * 100.0;
             c.hist.push(c.util);
@@ -485,7 +491,8 @@ impl PerfSampler {
         m.hist.push(m.used as f32);
     }
 
-    pub fn rest(&mut self, p: &mut Perf) -> HashMap<u32, ProcGpu> {
+    /// With `procs`, also what each process makes of the GPUs.
+    pub fn rest(&mut self, p: &mut Perf, procs: bool) -> Option<HashMap<u32, ProcGpu>> {
         let now = Instant::now();
         let dt = (now - self.last).as_secs_f64().max(0.001);
         self.last = now;
@@ -493,7 +500,8 @@ impl PerfSampler {
         speed(&mut p.cpu);
         self.disk(p);
         self.net(p, dt);
-        self.gpu(p, dt)
+        self.gpu(p, dt);
+        procs.then(|| self.gpu_procs(p))
     }
 
     // ---- disks ------------------------------------------------------------
@@ -637,7 +645,7 @@ impl PerfSampler {
 
     // ---- gpu ------------------------------------------------------------------
 
-    fn gpu(&mut self, p: &mut Perf, dt: f64) -> HashMap<u32, ProcGpu> {
+    fn gpu(&mut self, p: &mut Perf, dt: f64) {
         use windows::Wdk::Graphics::Direct3D::*;
         if self.n == 1 {
             p.gpus = enum_gpus();
@@ -649,6 +657,11 @@ impl PerfSampler {
             let luid = LUID { LowPart: g.luid as u32, HighPart: (g.luid >> 32) as i32 };
             let mut top = 0f32;
             for e in g.engines.iter_mut() {
+                // Many engines are never used at all; those are only looked at now and then.
+                if e.last == 1 && self.n % 5 != 0 {
+                    e.hist.push(0.0);
+                    continue;
+                }
                 let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
                 q.Anonymous.QueryNode.NodeId = e.node;
                 unsafe {
@@ -658,7 +671,9 @@ impl PerfSampler {
                     let n = &q.QueryResult.NodeInformation;
                     let t = n.GlobalInformation.RunningTime + n.SystemInformation.RunningTime;
                     if e.last != 0 {
-                        e.util = ((t - e.last) as f64 / (dt * 1e7) * 100.0).clamp(0.0, 100.0) as f32;
+                        // The first use of an engine may lie a few samples back.
+                        let ran = if e.last > 1 { t.saturating_sub(e.last) } else { 0 };
+                        e.util = (ran as f64 / (dt * 1e7) * 100.0).min(100.0) as f32;
                         e.hist.push(e.util);
                     }
                     e.last = t.max(1);
@@ -691,7 +706,11 @@ impl PerfSampler {
             }
         }
         p.gpu_util = best;
-
+    }
+    pub fn gpu_procs(&mut self, p: &Perf) -> HashMap<u32, ProcGpu> {
+        let now = Instant::now();
+        let dt = (now - self.last_procs).as_secs_f64().max(0.001);
+        self.last_procs = now;
         let mut out: HashMap<u32, ProcGpu> = HashMap::new();
         let mut cur = HashMap::with_capacity(self.eng_prev.len() + 16);
         let idx = |luid: u64, node: u32| p.gpus.iter().find(|g| g.luid == luid).and_then(|g| Some((g.index as u8, g.engines.iter().position(|e| e.node == node)? as u8)));

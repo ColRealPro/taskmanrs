@@ -11,7 +11,7 @@ use windows::Win32::Storage::FileSystem::*;
 const VERSION: u32 = 1;
 const MAX: usize = 1500;
 
-#[derive(Clone, Default)]
+#[derive(Clone, Default, PartialEq)]
 pub struct Entry {
     /// Filled in by `put`
     pub stamp: u64,
@@ -67,7 +67,7 @@ impl Files {
     pub fn put(&mut self, path: &str, mut e: Entry) {
         e.stamp = stamp(path);
         if e.stamp != 0 {
-            self.dirty = true;
+            self.dirty |= self.map.get(path) != Some(&e);
             self.map.insert(path.to_string(), e);
         }
     }

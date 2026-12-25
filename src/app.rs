@@ -327,6 +327,17 @@ impl App {
         crate::win::apply_theme(self.hwnd, &self.th);
         self.inv();
     }
+    /// Tells the sampler whether processes, or counts over all of them, can be seen.
+    pub fn watch(&self) {
+        use std::sync::atomic::Ordering::Relaxed;
+        let on = self.visible && (matches!(self.page, Page::Processes | Page::Details | Page::Users) || self.page == Page::Performance && self.perf.sel == Res::Cpu);
+        if self.eng.need_procs.load(Relaxed) != on {
+            self.eng.need_procs.store(on, Relaxed);
+            if on {
+                self.eng.peek();
+            }
+        }
+    }
     fn data_live(&self) -> bool {
         self.visible
     }
@@ -336,11 +347,19 @@ impl App {
             return;
         }
         let Some(s) = self.eng.snap.lock().unwrap().take() else { return };
-        self.snap = Some(s);
+        let old = self.snap.replace(s);
+        let new = |s: &Snap| match self.page {
+            Page::AppHistory | Page::Settings => false,
+            // Which of them are running
+            Page::Startup => old.as_ref().is_none_or(|o| !Arc::ptr_eq(&o.procs, &s.procs)),
+            Page::Services => old.as_ref().is_none_or(|o| !Arc::ptr_eq(&o.services, &s.services)),
+            _ => true,
+        };
+        let new = self.snap.as_ref().is_some_and(|s| new(s));
         if let (Some(t), Some(s)) = (&mut self.tray, &self.snap) {
             t.update(&s.perf, &self.th);
         }
-        if self.data_live() {
+        if new && self.data_live() {
             self.rebuild();
             self.inv_rect(self.body());
             self.sync_commands();
@@ -1063,7 +1082,7 @@ impl App {
             }
             y += h;
         }
-        self.tx.trim();
+        self.tx.tidy();
     }
     pub fn free_buf(&mut self) {
         if let Some((dc, bm, ..)) = self.bufdc.take() {
@@ -1073,6 +1092,7 @@ impl App {
             }
         }
         self.buf = Vec::new();
+        self.tx.trim();
     }
     /// Off-screen render used for README images and layout checks.
     pub fn render(&mut self) -> Vec<u32> {
@@ -2751,7 +2771,7 @@ impl App {
                 let mut i = 0;
                 while i < all.len() {
                     let me = s.procs.iter().find(|p| p.pid == all[i]).map_or(0, |p| p.st.create);
-                    for p in &s.procs {
+                    for p in s.procs.iter() {
                         if p.ppid == all[i] && p.pid != 0 && !all.contains(&p.pid) && p.st.create >= me {
                             all.push(p.pid);
                         }

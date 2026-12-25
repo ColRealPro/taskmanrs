@@ -460,6 +460,12 @@ impl Text {
             self.trim();
         }
     }
+    /// Letters stay drawn between frames unless very many have come together.
+    pub fn tidy(&mut self) {
+        if self.bits.len() > 768 << 10 {
+            self.trim();
+        }
+    }
     pub fn trim(&mut self) {
         self.glyphs = HashMap::new();
         self.bits = Vec::new();
