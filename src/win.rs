@@ -22,6 +22,7 @@ const T_TIP: usize = 1;
 const T_SAVE: usize = 2;
 const T_ANIM: usize = 3;
 const T_LATE: usize = 4;
+const T_SWAP: usize = 5;
 
 thread_local! {
     static APP: Cell<*mut App> = const { Cell::new(std::ptr::null_mut()) };
@@ -36,6 +37,10 @@ thread_local! {
     static HIGH: Cell<u16> = const { Cell::new(0) };
 }
 
+/// Keeps the progress of a replacement moving on screen.
+pub fn swap_timer(h: HWND) {
+    unsafe { SetTimer(Some(h), T_SWAP, 100, None) };
+}
 /// Run `f` on the app unless it is already borrowed further up the stack, then
 /// run anything modal it queued with the borrow released.
 pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
@@ -465,6 +470,11 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                             let _ = KillTimer(Some(h), T_ANIM);
                         }
                     }
+                    T_SWAP => {
+                        if with(|a| a.swap_tick()) == Some(false) {
+                            let _ = KillTimer(Some(h), T_SWAP);
+                        }
+                    }
                     T_LATE => {
                         let _ = KillTimer(Some(h), T_LATE);
                         with(|a| {
@@ -601,6 +611,10 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             // Second launch: come back to the front.
             m if m == WM_APP + 20 => {
                 restore(h);
+                return LRESULT(0);
+            }
+            crate::sys::replace::WM_STEP => {
+                with(|a| a.swap_step(wp.0, lp.0));
                 return LRESULT(0);
             }
             WM_CLOSE => {

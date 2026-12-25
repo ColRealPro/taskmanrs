@@ -229,6 +229,18 @@ fn replace_and_restore() {
         let _ = RegDeleteTreeW(HKEY_CURRENT_USER, windows::core::PCWSTR(k.as_ptr()));
     }
 }
+/// The bar follows the installer, holds when a step takes longer, and never goes back.
+#[test]
+fn replacing_shows_how_far_it_is() {
+    use crate::app::Swap;
+    let ago = |ms| std::time::Instant::now() - std::time::Duration::from_millis(ms);
+    let w = Swap { from: 0.02, to: 0.22, ms: 8000.0, since: ago(4000), ..Swap::new(true) };
+    assert!((w.at() - 0.12).abs() < 0.002);
+    assert_eq!(Swap { since: ago(60_000), ..w }.at(), 0.22);
+    let end = Swap { from: 0.24, to: 1.0, ms: 30_300.0, since: ago(40_000), ..w };
+    assert_eq!(end.at(), 1.0);
+    assert_eq!(Swap::new(true).at(), 0.0);
+}
 /// A Windows file passes the real scan; also shows that the scan can run here.
 #[test]
 fn defender_scan_accepts_a_system_file() {

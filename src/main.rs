@@ -67,6 +67,7 @@ fn main() {
         sys::util::lock_to(val("--lock").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect());
     }
     if let Some(act) = sys::replace::Act::parse(&args) {
+        sys::replace::tell_to(num("--tell").unwrap_or(0) as isize);
         // The elevated copy must not ask again.
         let r = if args.iter().any(|a| a == "--elevated") { sys::replace::apply(act) } else { sys::replace::set(act) };
         std::process::exit(r.err().unwrap_or(0) as i32);

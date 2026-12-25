@@ -527,6 +527,15 @@ pub fn combo(cx: &mut Cx, r: Rect, label: &str, hot: bool, down: bool, dip: f32,
     let l = cx.layer(q, |cx| cx.tx.draw(cx.cv, q, "\u{E70D}", font::I10, ink(th, 2), Al::C));
     cx.cv.put(&l, Put { dy: dip * cx.s, fine: true, ..Put::default() });
 }
+/// The thin bar of a job whose length is known, `at` of the way along.
+pub fn progress(cx: &mut Cx, r: Rect, at: f32) {
+    let (x, y, w) = (r.x as f32, r.y as f32 + r.h as f32 / 2.0, r.w as f32);
+    let (thin, thick) = (cx.s.round().max(1.0), (3.0 * cx.s).round());
+    cx.cv.roundf(x, (y - thin / 2.0).floor(), w, thin, thin / 2.0, Color(if cx.th.dark { 0x8bffffff } else { 0x72000000 }));
+    if at > 0.0 {
+        cx.cv.roundf(x, (y - thick / 2.0).floor(), (w * at).max(thick), thick, thick / 2.0, cx.th.accent);
+    }
+}
 /// The square button that opens and closes an expander.
 pub fn chevron(cx: &mut Cx, id: K, r: Rect, open: bool, hot: bool, down: bool) {
     let (th, st) = (cx.th, state(true, hot, down));

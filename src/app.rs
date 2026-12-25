@@ -16,6 +16,7 @@ use crate::textbox::*;
 use crate::theme::*;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::time::Instant;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::Input::KeyboardAndMouse::*;
@@ -195,6 +196,24 @@ impl Fly {
         matches!(self.items.get(i), Some(MI::Item(_, _, true, _) | MI::Sub(_, _, true)))
     }
 }
+/// The change of Task Manager while it is under way.
+#[derive(Clone, Copy)]
+pub struct Swap {
+    /// Turning it on, which takes a while, rather than off.
+    pub on: bool,
+    pub from: f32,
+    pub to: f32,
+    pub ms: f32,
+    pub since: Instant,
+}
+impl Swap {
+    pub fn new(on: bool) -> Swap {
+        Swap { on, from: 0.0, to: 0.0, ms: 1.0, since: Instant::now() }
+    }
+    pub fn at(&self) -> f32 {
+        self.from + (self.to - self.from) * (self.since.elapsed().as_secs_f32() * 1000.0 / self.ms).min(1.0)
+    }
+}
 /// What is closing keeps its last look while it goes.
 struct Ghost {
     id: u32,
@@ -279,7 +298,7 @@ pub struct App {
     hist_gen: u32,
     caret: bool,
     pub replaced: replace::State,
-    replacing: bool,
+    swap: Option<Swap>,
     svc_icon: u32,
     user_icon: u32,
     app_icon: Option<crate::sys::icons::Pix>,
@@ -322,7 +341,7 @@ impl App {
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
             overflow: Vec::new(), dlg: None, drop: None, fly: None, ghosts: Vec::new(), pill: (0.0, 0.0), perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
-            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()),
+            replaced: replace::State::Off, swap: None, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()),
             dirty: true, buf: Vec::new(), bufdc: None,
         }
     }
@@ -709,7 +728,7 @@ impl App {
                 "key" => _ = self.key(n as u16, false, false, false),
                 "expand" => self.cmd(Cmd::ExpandAll),
                 "replaced" => self.replaced = replace::State::On,
-                "replacing" => self.replacing = true,
+                "replacing" => self.swap = Some(Swap { from: n as f32 / 1000.0, to: n as f32 / 1000.0, ..Swap::new(v != "undo") }),
                 "cards" => self.cards = [n != 0; 3],
                 "drop" => self.combo(n as u8),
                 "more" => {
@@ -1140,7 +1159,7 @@ impl App {
                             (5, "Ask me before applying Efficiency mode", "Display confirmation dialog before applying Efficiency mode"),
                         ],
                     ),
-                    (8, "\u{E8AB}", "Replace Task Manager", if self.replaced == replace::State::On { "This app opens whenever Windows would open Task Manager" } else { "Open this app instead of the one that comes with Windows" }, &[]),
+                    (8, "\u{E8AB}", "Replace Task Manager", "Open this app instead of Task Manager", &[]),
                 ],
             ),
             (
@@ -1181,7 +1200,7 @@ impl App {
                     0 => ["Use system setting", "Light", "Dark"][self.st.theme.min(2) as usize],
                     1 => PAGES[self.st.start_page.min(6) as usize].title(),
                     2 => ["High", "Normal", "Low", "Paused"][self.st.speed.min(3) as usize],
-                    8 if self.replacing => "Checking",
+                    8 if self.swap.is_some() => "Restoring",
                     8 if self.replaced == replace::State::On => "Restore",
                     8 => "Replace",
                     _ => "",
@@ -1215,12 +1234,37 @@ impl App {
     }
     /// Width of the combo box or button on the right of a settings card.
     fn side_w(&mut self, id: u8, t: &str) -> i32 {
+        if id == 8 && self.swap.as_ref().is_some_and(|w| w.on) {
+            return self.d(140);
+        }
         let w = self.tx.width(t, font::X14).ceil() as i32;
         if id == 8 { w + self.d(24) } else { (w + self.d(50)).max(self.d(130)) }
     }
     fn side_rect(&mut self, r: Rect, id: u8, t: &str) -> Rect {
         let w = self.side_w(id, t);
         Rect::new(r.r() - self.d(33) - w, r.y + (r.h - self.d(32) + 1) / 2, w, self.d(32))
+    }
+    /// The installer has got to its next step.
+    pub fn swap_step(&mut self, to: usize, ms: isize) {
+        if let Some(w) = self.swap.as_mut().filter(|w| w.on) {
+            let from = w.at();
+            *w = Swap { from, to: (to.min(1000) as f32 / 1000.0).max(from), ms: ms.clamp(1, 60_000) as f32, since: Instant::now(), ..*w };
+            crate::win::swap_timer(self.hwnd);
+            self.layout();
+            self.inv();
+        }
+    }
+    /// Moves the bar on; a timer is enough for something this slow.
+    pub fn swap_tick(&mut self) -> bool {
+        if self.swap.is_some() && self.page == Page::Settings {
+            for (r, e) in self.set_flow() {
+                if let SE::Card { id: 8, side, .. } = e {
+                    let q = self.side_rect(r, 8, side);
+                    self.inv_rect(q);
+                }
+            }
+        }
+        self.swap.is_some()
     }
     fn check_val(&mut self, i: u8) -> &mut u32 {
         let s = &mut self.st;
@@ -1253,6 +1297,7 @@ impl App {
             let on = match id {
                 Id::SetCheck(8) => self.st.dump_hv != 0,
                 Id::Cmd(Cmd::Reset) => !self.st.is_default(),
+                Id::Cmd(Cmd::ReplaceTm) => self.swap.is_none(),
                 _ => true,
             };
             self.wid.push(Widget { r: q.inter(&b), id, on, tip });
@@ -1665,8 +1710,10 @@ impl App {
                     if let Some(o) = open {
                         let q = Rect::new(r.r() - cx.d(41), r.y + (r.h - cx.d(32) + 1) / 2, cx.d(32), cx.d(32));
                         dialog::chevron(cx, K::Id(i), q, o, hot, down);
+                    } else if let Some(w) = self.swap.as_ref().filter(|w| id == 8 && w.on) {
+                        dialog::progress(cx, q, w.at());
                     } else if id == 8 {
-                        dialog::button(cx, K::Id(i), q, side, false, true, hot, down, false);
+                        dialog::button(cx, K::Id(i), q, side, false, self.swap.is_none(), hot, down, false);
                     } else {
                         // The box shows its text again once the closing list lets go of it.
                         let shut = self.ghosts.iter().filter(|g| matches!(g.how, Leave::Drop(_)) && g.r.has(q.x + q.w / 2, q.y + q.h / 2)).find_map(|g| anim::ms(K::Ghost(g.id)));
@@ -3657,29 +3704,32 @@ impl App {
                 }));
             }
             Cmd::ReplaceTm => {
-                if self.replacing {
+                if self.swap.is_some() {
                     return;
                 }
                 let act = if self.replaced == replace::State::On { replace::Act::Restore } else { replace::Act::Install };
                 let go = move |a: &mut App| {
-                    a.replacing = true;
+                    a.swap = Some(Swap::new(act == replace::Act::Install));
+                    replace::tell_to(a.hwnd.0 as isize);
+                    a.layout();
                     a.inv();
                     a.eng.job(move || replace::set(act), |a, r| {
-                        a.replacing = false;
+                        a.swap = None;
                         a.replaced = replace::state();
+                        a.layout();
                         a.inv();
                         match r {
                             // The UAC prompt was declined.
                             Ok(()) | Err(1223) => {}
-                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::error("Your antivirus blocked this app", "Everything was put back, and Windows opens its own Task Manager.\n\nIf you trust this app, report it as a false positive or allow it in your antivirus, then try again.")),
+                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::error("Your antivirus blocked this app", "The change was undone. Task Manager still works.")),
                             Err(e) => a.error("Replace Task Manager", e),
                         }
                     })
                 };
                 match &self.replaced {
                     replace::State::Other(v) => {
-                        let msg = format!("Windows currently opens {v} instead of Task Manager. It will be restored if you turn this off again.");
-                        self.show_dialog(Dialog::new("Replace the current Task Manager replacement?", &msg, "Replace", "Cancel", move |a, _| go(a)));
+                        let msg = format!("Windows opens {v} instead of Task Manager. Restore brings that app back.");
+                        self.show_dialog(Dialog::new("Replace the current app?", &msg, "Replace", "Cancel", move |a, _| go(a)));
                     }
                     _ => go(self),
                 }

@@ -14,6 +14,7 @@ use super::util::*;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::System::Registry::*;
 
@@ -248,9 +249,12 @@ fn vet(file: &str) -> Result<(), u32> {
         Err(2) | Err(5) => Err(ERROR_VIRUS_INFECTED),
         Err(e) => Err(e),
     };
+    tell(20, 600);
     scan(file)?;
     start()?;
+    tell(220, 8000);
     std::thread::sleep(Duration::from_secs(8));
+    tell(240, 600);
     scan(file)?;
     start()
 }
@@ -259,14 +263,34 @@ fn vet(file: &str) -> Result<(), u32> {
 /// first and removes it up to a minute later, so opening it is the test.
 fn prove(file: &str) -> Result<(), u32> {
     let tm = format!("{}\\System32\\taskmgr.exe", windows_dir());
+    tell(1000, 30_300);
     for s in 0..=30 {
+        if s > 0 {
+            std::thread::sleep(Duration::from_secs(1));
+        }
         std::fs::File::open(file).map_err(|_| ERROR_VIRUS_INFECTED)?;
         if matches!(s, 0 | 5 | 15 | 30) && run(&tm, &["--check"], Duration::from_secs(15)) != Ok(0) {
             return Err(ERROR_VIRUS_INFECTED);
         }
-        std::thread::sleep(Duration::from_secs(1));
     }
     Ok(())
+}
+/// The message that tells a window how far the installer is.
+pub const WM_STEP: u32 = 0x8000 + 21;
+static WINDOW: AtomicIsize = AtomicIsize::new(0);
+/// The window that shows the progress; the elevated half gets it as an argument.
+pub fn tell_to(h: isize) {
+    WINDOW.store(h, Ordering::Relaxed);
+}
+/// Reports that it takes about `ms` from here to get to `to` thousandths.
+fn tell(to: usize, ms: isize) {
+    use windows::Win32::{Foundation::*, UI::WindowsAndMessaging::PostMessageW};
+    let h = WINDOW.load(Ordering::Relaxed);
+    if h != 0 {
+        unsafe {
+            let _ = PostMessageW(Some(HWND(h as _)), WM_STEP, WPARAM(to), LPARAM(ms));
+        }
+    }
 }
 pub fn state() -> State {
     Place::system().state()
@@ -301,5 +325,5 @@ pub fn set(act: Act) -> Result<(), u32> {
         return apply(act);
     }
     let flag = Act::ALL.iter().find(|x| x.1 == act).map_or("", |x| x.0);
-    super::actions::run_admin(&format!("{flag} --elevated"))
+    super::actions::run_admin(&format!("{flag} --elevated --tell {}", WINDOW.load(Ordering::Relaxed)))
 }
