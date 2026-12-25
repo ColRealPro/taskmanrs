@@ -812,8 +812,8 @@ impl List {
                             let e = self.d(if name { 14 } else { 11 });
                             Rect::new(r.x + self.d(4), r.y + self.d(5) + f, r.w - self.d(4) - e, self.d(9))
                         };
-                        // The original gives the descending glyph no dark colour of its own.
-                        let c = if self.desc { Color::rgb(0) } else { th.dim };
+                        // The original leaves the descending arrow black in dark mode, a bug not worth keeping.
+                        let c = th.dim;
                         if cx.s == 1.0 {
                             let bg = if hov { th.hover.over(th.bg) } else { th.bg };
                             arrow_ct(cx, a.x + (a.w - 1) / 2, a.y + 1, self.desc, c, bg);
