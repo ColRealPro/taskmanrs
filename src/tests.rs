@@ -158,7 +158,7 @@ fn replace_and_restore() {
     use windows::Win32::System::Registry::*;
     let id = format!("taskmanrs-selftest-{}", std::process::id());
     let tmp = std::env::temp_dir().join(&id);
-    let mut p = Place { root: HKEY_CURRENT_USER, key: format!("Software\\{id}\\taskmgr.exe"), app: format!("Software\\{id}\\app"), dir: tmp.to_string_lossy().into(), check: |_| Ok(()) };
+    let mut p = Place { root: HKEY_CURRENT_USER, key: format!("Software\\{id}\\taskmgr.exe"), app: format!("Software\\{id}\\app"), dir: tmp.to_string_lossy().into(), check: |_| Ok(()), prove: |_| Ok(()) };
     let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
     let key = p.key.clone();
     let raw = || Key::open(HKEY_CURRENT_USER, &key).and_then(|k| k.str("Debugger"));
@@ -173,7 +173,16 @@ fn replace_and_restore() {
     p.check = |f| std::fs::remove_file(f).map_err(|_| 1);
     assert!(p.install(&me).is_err() && clean(&p));
 
+    // Nor does one that is blocked, or removed, once the redirect is in use.
     p.check = |_| Ok(());
+    p.prove = |_| Err(ERROR_VIRUS_INFECTED);
+    assert_eq!(p.install(&me), Err(ERROR_VIRUS_INFECTED));
+    assert!(clean(&p));
+    p.prove = |f| std::fs::remove_file(f).map_err(|_| 1);
+    assert_eq!(p.install(&me), Err(ERROR_VIRUS_INFECTED));
+    assert!(clean(&p));
+
+    p.prove = |_| Ok(());
     p.install(&me).unwrap();
     assert_eq!((p.state(), raw()), (State::On, Some(format!("\"{}\"", p.exe()))));
     assert_eq!(std::fs::read(p.exe()).unwrap(), std::fs::read(&me).unwrap());

@@ -3671,7 +3671,7 @@ impl App {
                         match r {
                             // The UAC prompt was declined.
                             Ok(()) | Err(1223) => {}
-                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::error("Your antivirus blocked this app", "Nothing was changed, and Windows still opens its own Task Manager.\n\nIf you trust this app, report it as a false positive or allow it in your antivirus, then try again.")),
+                            Err(replace::ERROR_VIRUS_INFECTED) => a.show_dialog(Dialog::error("Your antivirus blocked this app", "Everything was put back, and Windows opens its own Task Manager.\n\nIf you trust this app, report it as a false positive or allow it in your antivirus, then try again.")),
                             Err(e) => a.error("Replace Task Manager", e),
                         }
                     })

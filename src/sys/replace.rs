@@ -7,8 +7,9 @@
 //!
 //! The danger is a redirect to a program that is not there: Windows then opens
 //! nothing at all. So the copy has to pass the antivirus and run before the
-//! redirect is written, a failure undoes everything, and a .reg file beside the
-//! copy turns it off without needing this program.
+//! redirect is written, and has to open through the redirect for a while after.
+//! A failure undoes everything, and a .reg file beside the copy turns it off
+//! without needing this program.
 use super::util::*;
 use std::os::windows::process::CommandExt;
 use std::path::Path;
@@ -42,14 +43,19 @@ pub struct Place {
     pub dir: String,
     /// Decides whether a copy may be used.
     pub check: fn(&str) -> Result<(), u32>,
+    /// Makes sure the copy still opens once the redirect is on.
+    pub prove: fn(&str) -> Result<(), u32>,
 }
 /// From the machine registry, not the environment, which a user can change.
 fn program_files() -> String {
     Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows\\CurrentVersion").and_then(|k| k.str("ProgramFilesDir")).unwrap_or_else(|| "C:\\Program Files".into())
 }
+fn windows_dir() -> String {
+    Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion").and_then(|k| k.str("SystemRoot")).unwrap_or_else(|| "C:\\Windows".into())
+}
 impl Place {
     pub fn system() -> Place {
-        Place { root: HKEY_LOCAL_MACHINE, key: KEY.into(), app: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaskManRs".into(), dir: format!("{}\\TaskManRs", program_files()), check: vet }
+        Place { root: HKEY_LOCAL_MACHINE, key: KEY.into(), app: "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\TaskManRs".into(), dir: format!("{}\\TaskManRs", program_files()), check: vet, prove }
     }
     pub fn exe(&self) -> String {
         format!("{}\\{EXE}", self.dir)
@@ -77,7 +83,14 @@ impl Place {
         let r = if from.eq_ignore_ascii_case(&to) { (self.check)(&to) } else { self.copy(from, &to) };
         // From here on a failure must not leave Windows pointing at a bad file.
         let r = r.and_then(|_| self.register()).and_then(|_| self.redirect());
-        let r = r.and_then(|_| if Path::new(&to).exists() { Ok(()) } else { Err(ERROR_VIRUS_INFECTED) });
+        let r = r.and_then(|_| {
+            let r = (self.prove)(&to).and_then(|_| if Path::new(&to).exists() { Ok(()) } else { Err(ERROR_VIRUS_INFECTED) });
+            if r.is_err() {
+                // First of all, Windows gets its own Task Manager back.
+                let _ = self.restore();
+            }
+            r
+        });
         if r.is_err() && !(self.state() == State::On && Path::new(&to).exists()) {
             let _ = self.remove();
         }
@@ -240,6 +253,20 @@ fn vet(file: &str) -> Result<(), u32> {
     std::thread::sleep(Duration::from_secs(8));
     scan(file)?;
     start()
+}
+/// Opens Task Manager the way Windows does and keeps an eye on the copy: an
+/// antivirus may object only once the redirect is used. It blocks the file
+/// first and removes it up to a minute later, so opening it is the test.
+fn prove(file: &str) -> Result<(), u32> {
+    let tm = format!("{}\\System32\\taskmgr.exe", windows_dir());
+    for s in 0..=30 {
+        std::fs::File::open(file).map_err(|_| ERROR_VIRUS_INFECTED)?;
+        if matches!(s, 0 | 5 | 15 | 30) && run(&tm, &["--check"], Duration::from_secs(15)) != Ok(0) {
+            return Err(ERROR_VIRUS_INFECTED);
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+    Ok(())
 }
 pub fn state() -> State {
     Place::system().state()
