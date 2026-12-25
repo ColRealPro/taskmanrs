@@ -255,20 +255,6 @@ impl Canvas {
             }
         }
     }
-    /// Vertical anti-aliased span within one pixel column.
-    pub fn vspan(&mut self, x: i32, y0: f32, y1: f32, c: Color) {
-        if x < self.clip.x || x >= self.clip.r() || y1 <= y0 {
-            return;
-        }
-        let y0 = y0.max(self.clip.y as f32);
-        let y1 = y1.min(self.clip.b() as f32);
-        let mut y = y0.floor() as i32;
-        while (y as f32) < y1 {
-            let cov = (y1.min(y as f32 + 1.0) - y0.max(y as f32)).clamp(0.0, 1.0);
-            self.px(x, y, c, cov);
-            y += 1;
-        }
-    }
     /// Blit premultiplied BGRA pixels.
     pub fn image(&mut self, x: i32, y: i32, w: i32, h: i32, px: &[u32], opacity: f32) {
         let r = Rect::new(x, y, w, h).inter(&self.clip);
@@ -839,16 +825,6 @@ impl Text {
             out.push(line);
         }
         out
-    }
-    /// Wrapped paragraph; returns the height used.
-    pub fn para(&mut self, cv: &mut Canvas, r: Rect, s: &str, font: Font, c: Color, al: Al) -> i32 {
-        let lh = self.metrics(font).1.ceil() as i32;
-        let mut y = r.y;
-        for l in self.wrap_lines(s, font, r.w) {
-            self.draw_top(cv, Rect::new(r.x, y, r.w, lh), &l, font, c, al);
-            y += lh;
-        }
-        y - r.y
     }
 }
 

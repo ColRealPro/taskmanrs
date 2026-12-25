@@ -154,10 +154,13 @@ impl TextBox {
             if s.is_empty() {
                 tx.draw(cv, r, hint, f, hint_col, Al::L);
             } else {
+                let base = (top + asc).round() as i32;
+                tx.run(cv, r.x as f32 - sc, base, &s, f, th.text);
                 if a != b && foc {
-                    cv.fill(Rect::new(r.x + xa as i32, top as i32, (xb - xa) as i32, lh.ceil() as i32), th.accent.alpha(0.45));
+                    let q = Rect::new(r.x + xa as i32, top as i32, (xb - xa).round() as i32, lh.ceil() as i32);
+                    cv.fill(q, th.marked);
+                    cv.with_clip(q, |cv| tx.run(cv, r.x as f32 - sc, base, &s, f, Color::rgb(0xffffff)));
                 }
-                tx.run(cv, r.x as f32 - sc, (top + asc).round() as i32, &s, f, th.text);
             }
             if foc && a == b {
                 cv.fill(Rect::new(r.x + (cxp - sc) as i32, top as i32 + 1, (1.0f32 * tx.scale).round().max(1.0) as i32, lh as i32 - 1), th.text);

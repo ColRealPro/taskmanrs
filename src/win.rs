@@ -117,7 +117,7 @@ fn tool(h: HWND) -> TTTOOLINFOW {
     // Size without the trailing reserved pointer works with every comctl32.
     TTTOOLINFOW { cbSize: (size_of::<TTTOOLINFOW>() - size_of::<usize>()) as u32, uFlags: TTF_TRACK | TTF_ABSOLUTE, hwnd: h, uId: 1, ..Default::default() }
 }
-pub fn tip(h: HWND, t: String) {
+pub fn tip(h: HWND, t: String, xaml: bool) {
     TIP.with_borrow_mut(|v| {
         if !v.0.is_invalid() {
             unsafe { SendMessageW(v.0, TTM_TRACKACTIVATE, Some(WPARAM(0)), Some(LPARAM(&tool(h) as *const _ as isize))) };
@@ -128,7 +128,7 @@ pub fn tip(h: HWND, t: String) {
         if t.is_empty() {
             let _ = KillTimer(Some(h), T_TIP);
         } else if !h.is_invalid() {
-            SetTimer(Some(h), T_TIP, 600, None);
+            SetTimer(Some(h), T_TIP, if xaml { 800 } else { 600 }, None);
         }
     }
 }
@@ -141,13 +141,11 @@ fn show_tip(h: HWND, dark: bool) {
             let ic = INITCOMMONCONTROLSEX { dwSize: 8, dwICC: ICC_WIN95_CLASSES };
             let _ = InitCommonControlsEx(&ic);
             let Ok(t) = CreateWindowExW(WS_EX_TOPMOST | WS_EX_TRANSPARENT, w!("tooltips_class32"), None, WINDOW_STYLE(WS_POPUP.0 | TTS_NOPREFIX | TTS_ALWAYSTIP), 0, 0, 0, 0, Some(h), None, None, None) else { return };
-            if dark {
-                let _ = SetWindowTheme(t, w!("DarkMode_Explorer"), None);
-            }
             SendMessageW(t, TTM_SETMAXTIPWIDTH, None, Some(LPARAM(420)));
             v.0 = t;
             SendMessageW(t, TTM_ADDTOOLW, None, Some(LPARAM(&tool(h) as *const _ as isize)));
         }
+        let _ = SetWindowTheme(v.0, if dark { w!("DarkMode_Explorer") } else { w!("Explorer") }, None);
         let mut i = tool(h);
         i.lpszText = PWSTR(v.1.as_mut_ptr());
         let l = Some(LPARAM(&i as *const _ as isize));
@@ -383,7 +381,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             WM_ACTIVATE => {
                 ACTIVE.set(wp.0 & 0xFFFF != 0);
                 if wp.0 & 0xFFFF == 0 {
-                    tip(h, String::new());
+                    tip(h, String::new(), false);
                 }
                 let on = ACTIVE.get();
                 with(|a| if !on { a.fly_close() });
@@ -411,8 +409,12 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 match wp.0 {
                     T_TIP => {
                         let _ = KillTimer(Some(h), T_TIP);
-                        if let Some(d) = with(|a| a.th.dark) {
-                            show_tip(h, d);
+                        match with(|a| (a.tip_due(), a.th.dark)) {
+                            Some((None, d)) => show_tip(h, d),
+                            Some((Some(true), _)) => {
+                                SetTimer(Some(h), T_TIP, 5000, None);
+                            }
+                            _ => {}
                         }
                     }
                     T_SAVE => {
@@ -461,7 +463,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
             }
             WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => {
                 SetCapture(h);
-                tip(h, String::new());
+                tip(h, String::new(), false);
                 let (x, y) = xy(lp);
                 with(|a| a.mouse_down(x, y, m == WM_LBUTTONDBLCLK, down(VK_SHIFT), down(VK_CONTROL)));
                 return LRESULT(0);

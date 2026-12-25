@@ -197,7 +197,7 @@ impl Nat {
             }
         }
         if foc {
-            dots(cx.cv, r.inset(l, l, l, l), l, if k > 1 { Color::rgb(self.rows[k - 1][0] ^ 0xffffff) } else { cx.th.text });
+            dots(cx.cv, r.inset(l, l, l, l), l, if k > 1 { Color::rgb(self.rows[k - 1][0] ^ 0xffffff) } else { cx.th.cell });
         }
     }
 }
@@ -213,7 +213,7 @@ fn arrow(cx: &mut Cx, x: i32, y: i32, desc: bool) {
     const DOWN: [&[u8; 11]; 5] = [b"00000000000", b"00620002600", b"00072027000", b"00007470000", b"00000400000"];
     for (j, l) in (if desc { DOWN } else { UP }).iter().enumerate() {
         for (i, a) in l.iter().enumerate().filter(|(_, a)| **a > b'0') {
-            cx.cv.fill(Rect::new(x - 5 + i as i32, y + j as i32, 1, 1), cx.th.text.alpha((a - b'0') as f32 / 14.0));
+            cx.cv.fill(Rect::new(x - 5 + i as i32, y + j as i32, 1, 1), cx.th.cell.alpha((a - b'0') as f32 / 14.0));
         }
     }
 }
@@ -669,7 +669,7 @@ impl List {
                 let row = self.rows[i];
                 if row.kind == Kind::Group {
                     let c = cell(&row, self.defs[0].id);
-                    cx.tx.draw(cx.cv, r.inset(self.d(16) - self.hscroll, self.d(4), 0, 0), &c.text, font::UI16, th.text, Al::L);
+                    cx.tx.draw(cx.cv, r.inset(self.d(16) - self.hscroll, self.d(4), 0, 0), &c.text, font::UI16, th.cell, Al::L);
                     // Column rules continue through group headers on the big list.
                     for (_, x, w) in &cols {
                         cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
@@ -704,7 +704,7 @@ impl List {
                         let rule = Rect::new(x + w - line, r.y, line, r.h);
                         cx.cv.fill(rule, th.heat_line[k]);
                         if on && th.dark {
-                            cx.cv.fill(rule, th.text.alpha(0.028));
+                            cx.cv.fill(rule, th.cell.alpha(0.028));
                         }
                     } else if self.big {
                         cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
@@ -744,7 +744,7 @@ impl List {
                     }
                 }
                 if f > 0 {
-                    frame(cx.cv, Rect::new(x0, r.y, wide + 2 * line, r.h), line, th.text);
+                    frame(cx.cv, Rect::new(x0, r.y, wide + 2 * line, r.h), line, th.cell);
                 }
             }
         });
@@ -777,9 +777,9 @@ impl List {
                                 cx.tx.draw(cx.cv, Rect::new(r.x, r.y - self.d(2), r.w, self.d(9)), g, font::I8, th.dim, Al::C);
                             }
                         }
-                        cx.tx.draw(cx.cv, r.inset(self.d(6), 0, self.d(6), 0), def.title, font::UI, th.text, al);
+                        cx.tx.draw(cx.cv, r.inset(self.d(6), 0, self.d(6), 0), def.title, font::UI, th.cell, al);
                         if foc {
-                            dots(cx.cv, r, line, th.text);
+                            dots(cx.cv, r, line, th.cell);
                         }
                         continue;
                     }
@@ -811,13 +811,13 @@ impl List {
                     }
                     let (p, q) = (self.d(if name { 15 } else { 6 }) + f, self.d(7) + f);
                     if !tot.is_empty() {
-                        cx.tx.draw(cx.cv, Rect::new(r.x + p, r.y + self.d(5) + f, r.w - p - q, self.d(22)), &tot, font::UI16, th.text, Al::R);
+                        cx.tx.draw(cx.cv, Rect::new(r.x + p, r.y + self.d(5) + f, r.w - p - q, self.d(22)), &tot, font::UI16, th.cell, Al::R);
                     }
                     let t = Rect::new(r.x + p, r.b() - self.d(21) - f, r.w - p - q, self.d(18));
-                    cx.tx.draw(cx.cv, t, def.title, font::UI, if busy { th.text } else { th.dim }, al);
+                    cx.tx.draw(cx.cv, t, def.title, font::UI, if busy { th.cell } else { th.dim }, al);
                     cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.line);
                     if foc {
-                        frame(cx.cv, Rect::new(r.x, r.y, r.w, r.h - line), line, th.text);
+                        frame(cx.cv, Rect::new(r.x, r.y, r.w, r.h - line), line, th.cell);
                     }
                 }
                 if self.big {

@@ -28,11 +28,11 @@ pub enum Cmd {
     Prio(u32), OnTop, MemPct(bool), DiskPct(bool), NetPct(bool),
     ColToggle(u16), Columns, HideCol(u16), FitCol(u16),
     Copy, ResMon, NetDetails, CpuGraph(u8), Kernel, Summary, View(Res), SideGraphs, GpuSingle(bool), EngineSel(u8, u8),
-    OpenApp, ClearHistory, Enable, Disable, TaskScheduler,
+    OpenApp, ClearHistory, Enable, Disable,
     Disconnect, SignOut, Connect, Message, ManageUsers, ReplaceTm,
     Front, MinWin, MaxWin, SwitchUser, StopChild,
     SvcStart, SvcStop, SvcRestart, OpenServices,
-    Speed(u8), Refresh, Theme(u8), StartPage(u8), Reset, Feedback, Exit, Restore, CopyRow, Nav(Page), Admin,
+    Speed(u8), Refresh, Theme(u8), StartPage(u8), Reset, Feedback, Exit, Restore, CopyRow, Admin,
 }
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Id {
@@ -193,10 +193,12 @@ pub struct App {
     set_h: i32,
     pub mouse: (i32, i32),
     tip_text: String,
+    /// The tip belongs to a XAML control; those show it in a bubble, everything else in a Win32 tooltip.
+    tip_xaml: bool,
+    bubble: Option<(Rect, Vec<String>)>,
     pub tray: Option<crate::tray::Tray>,
     typed: (u64, String),
     dirty: bool,
-    pub first_paint: bool,
     buf: Vec<u32>,
     bufdc: Option<(HDC, HBITMAP, *mut u32, i32, i32)>,
 }
@@ -222,8 +224,8 @@ impl App {
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
             overflow: Vec::new(), dlg: None, drop: None, fly: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
-            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
-            dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
+            replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()),
+            dirty: true, buf: Vec::new(), bufdc: None,
         }
     }
     pub fn d(&self, v: i32) -> i32 {
@@ -522,8 +524,17 @@ impl App {
                     self.more_menu();
                 }
                 "hot" => self.fly_hot(n as usize),
-                "key" => {
-                    self.key(n as u16, false, false, false);
+                "tip" => {
+                    // The tip of the n-th control
+                    self.layout();
+                    let r = self.wid[n as usize].r;
+                    self.mouse_move(r.x + r.w / 2, r.y + r.h / 2);
+                    self.tip_due();
+                }
+                // Types into the focused box, then selects it all
+                "type" => {
+                    v.chars().for_each(|c| self.char(c));
+                    self.key(0x41, true, false, false);
                 }
                 "eco" => self.eco(),
                 "columns" => self.columns(),
@@ -564,7 +575,13 @@ impl App {
                 "keys" => v.split(',').filter_map(|k| k.parse().ok()).for_each(|k| {
                     self.key(k, false, false, false);
                 }),
-                "wait" => self.wait_chain(),
+                "wait" => {
+                    self.wait_chain();
+                    // The answer normally arrives through the message loop.
+                    std::thread::sleep(std::time::Duration::from_millis(1500));
+                    let l = self.eng.take_jobs();
+                    l.into_iter().for_each(|f| f(self));
+                }
                 "report" => {
                     if let Some(s) = &self.snap {
                         println!("{}", self.perf.report(&s.perf, &self.st));
@@ -727,7 +744,7 @@ impl App {
             Page::Processes => {
                 let any = self.snap.is_some();
                 v.push(end(&t));
-                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && !t.no_eco && t.kind != 2)));
+                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && !t.no_eco && t.pids.len() == 1)));
                 m.extend([
                     MI::sub("&View", vec![MI::check("&Group by type", Cmd::Group, self.grouped()), MI::item("&Expand all", Cmd::ExpandAll, any), MI::item("&Collapse all", Cmd::CollapseAll, any)]),
                 ]);
@@ -758,7 +775,7 @@ impl App {
             }
             Page::Services => {
                 let x = self.sel_svc();
-                v.push(b("\u{E768}", "Start", Cmd::SvcStart, "Start the selected service", x.is_some_and(|x| x.state == 1)));
+                v.push(b("\u{E768}", "Start", Cmd::SvcStart, "Start the selected service", x.is_some_and(|x| matches!(x.state, 1 | 3 | 6 | 7))));
                 v.push(b("\u{E71A}", "Stop", Cmd::SvcStop, "Stop the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
                 v.push(b("\u{E777}", "Restart", Cmd::SvcRestart, "Restart the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
                 v.push(b("\u{E7C5}", "Open Services", Cmd::OpenServices, "Open the Services management tool", true));
@@ -1113,6 +1130,7 @@ impl App {
         if let Some(d) = &mut self.dlg {
             d.paint(cx, win);
         }
+        self.draw_bubble(cx);
     }
     fn draw_title(&mut self, cx: &mut Cx) {
         let th = cx.th;
@@ -1488,6 +1506,7 @@ impl App {
                 let r = d.rect;
                 self.inv_rect(r);
             }
+            self.tip_xaml = true;
             self.set_tip(tip);
             return;
         }
@@ -1550,12 +1569,47 @@ impl App {
         for r in inv {
             self.inv_rect(r);
         }
+        self.tip_xaml = tip == wt;
         self.set_tip(tip);
     }
     fn set_tip(&mut self, t: String) {
         if t != self.tip_text {
             self.tip_text = t.clone();
-            crate::win::tip(self.hwnd, t);
+            self.hide_bubble();
+            crate::win::tip(self.hwnd, t, self.tip_xaml);
+        }
+    }
+    fn hide_bubble(&mut self) {
+        if let Some((r, _)) = self.bubble.take() {
+            let g = self.d(8);
+            self.inv_rect(r.inset(-g, -g, -g, -g));
+        }
+    }
+    /// The tip's timer fired. Returns whether a bubble opened, or None when a Win32 tooltip is due.
+    pub fn tip_due(&mut self) -> Option<bool> {
+        if !self.tip_xaml {
+            return None;
+        }
+        if self.bubble.is_some() || self.tip_text.is_empty() {
+            self.hide_bubble();
+            return Some(false);
+        }
+        let l = self.tx.wrap_lines(&self.tip_text, font::X12, self.d(300));
+        let w = l.iter().map(|t| self.tx.width(t, font::X12).ceil() as i32).max().unwrap_or(0) + self.d(20);
+        let h = self.d(16 * l.len() as i32 + 16);
+        let (x, y) = self.mouse;
+        let up = y - self.d(20) - h;
+        let r = Rect::new((x - w / 2).min(self.w - w).max(0), if up < 0 { y + self.d(20) } else { up }, w, h);
+        self.bubble = Some((r, l));
+        let g = self.d(8);
+        self.inv_rect(r.inset(-g, -g, -g, -g));
+        Some(true)
+    }
+    fn draw_bubble(&self, cx: &mut Cx) {
+        let Some((r, l)) = &self.bubble else { return };
+        dialog::bubble(cx, *r);
+        for (i, t) in l.iter().enumerate() {
+            cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(10), r.y + cx.d(7 + 16 * i as i32), r.w, cx.d(16)), t, font::X12, dialog::ink(cx.th, 0), Al::L);
         }
     }
     pub fn mouse_move(&mut self, x: i32, y: i32) {
@@ -1684,6 +1738,7 @@ impl App {
             l.relayout();
         }
         let s = self.s;
+        self.hide_bubble();
         let i = self.fly_at(x, y);
         if let Some(p) = &mut self.fly {
             if !p.r.has(x, y) {
@@ -2333,6 +2388,7 @@ impl App {
         }
     }
     pub fn fly_close(&mut self) {
+        self.hide_bubble();
         if self.fly.take().is_some() {
             self.inv();
         }
@@ -3229,7 +3285,6 @@ impl App {
             }
             Cmd::Enable => self.toggle_startup(true),
             Cmd::Disable => self.toggle_startup(false),
-            Cmd::TaskScheduler => self.shell(None, "taskschd.msc", ""),
             Cmd::Disconnect => {
                 let Some(id) = self.sel_user().map(|u| u.id) else { return };
                 self.show_dialog(Dialog::new("Are you sure you want to disconnect the selected user(s)?", "", "Disconnect user", "Cancel", move |a, _| {
@@ -3357,7 +3412,6 @@ impl App {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
             },
             Cmd::Restore => crate::win::restore(self.hwnd),
-            Cmd::Nav(p) => self.go(p),
             Cmd::Admin => {
                 self.save();
                 let page = PAGES.iter().position(|p| *p == self.page).unwrap_or(0);
@@ -3489,9 +3543,6 @@ impl App {
     }
     pub fn text_focus(&self) -> bool {
         self.search.focus || self.dlg.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.1.focus))
-    }
-    pub fn set_open_all(&mut self) {
-        self.cmd(Cmd::ExpandAll);
     }
 }
 type PCWSTR_ = windows::core::PCWSTR;

@@ -545,6 +545,13 @@ pub fn flyout(cx: &mut Cx, r: Rect) {
     cx.cv.round(r, rad, cx.th.flyout);
     cx.cv.round_stroke(r, rad, cx.s, Color(if cx.th.dark { 0x33000000 } else { 0x0f000000 }));
 }
+/// The body of a tooltip.
+pub fn bubble(cx: &mut Cx, r: Rect) {
+    let rad = 4.0 * cx.s;
+    shadow(cx, r, rad, 2);
+    cx.cv.round(r, rad, Color::rgb(if cx.th.dark { 0x2b2b2b } else { 0xf2f2f2 }));
+    cx.cv.round_stroke(r, rad, cx.s, Color(if cx.th.dark { 0x33000000 } else { 0x0f000000 }));
+}
 fn shadow(cx: &mut Cx, r: Rect, rad: f32, n: i32) {
     for i in 0..n {
         let g = cx.d(3 * (n - i));
