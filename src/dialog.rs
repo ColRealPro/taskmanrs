@@ -1,4 +1,5 @@
 //! ContentDialog lookalike drawn inside the window.
+use crate::anim::{self, K};
 use crate::app::App;
 use crate::gfx::*;
 use crate::list::*;
@@ -311,9 +312,8 @@ impl Dialog {
             _ => {}
         }
     }
-    pub fn paint(&mut self, cx: &mut Cx, win: Rect) {
+    pub fn paint(&mut self, cx: &mut Cx) {
         let th = cx.th;
-        cx.cv.fill(win, Color::rgb(0).alpha(0.30));
         let (r, l) = (self.rect, cx.d(1).max(1));
         let rad = 8.0 * cx.s;
         shadow(cx, r, rad, 8);
@@ -353,7 +353,8 @@ impl Dialog {
                         if self.copy.is_some() && !dim {
                             let b = self.part_rect(Part::Copy, s);
                             let st = state(true, hot == Part::Copy, down == Part::Copy);
-                            cx.cv.round(b, 4.0 * s, neutral(th, st).fill);
+                            let c = anim::fill(K::Part(Part::Copy), neutral(th, st).fill, b);
+                            cx.cv.round(b, 4.0 * s, c);
                             cx.tx.draw(cx.cv, b, "\u{E8C8}", font::I20, ink(th, st), Al::C);
                         }
                     }
@@ -374,12 +375,12 @@ impl Dialog {
                                 cx.tx.draw(cx.cv, a, if self.list[i].shut { "\u{E76C}" } else { "\u{E70D}" }, font::I8, ink(th, if hot == Part::Arrow(i) { 0 } else { 2 }), Al::C);
                             }
                             let c = &self.list[i];
-                            checkbox(cx, b, &c.label, c.on, hot == Part::List(i), down == Part::List(i), true);
+                            checkbox(cx, K::Part(Part::List(i)), b, &c.label, c.on, hot == Part::List(i), down == Part::List(i), true);
                         }
                     }
                     El::Check => {
                         if let Some((t, on)) = &self.check {
-                            checkbox(cx, q, t, *on, hot == Part::Check, down == Part::Check, true);
+                            checkbox(cx, K::Part(Part::Check), q, t, *on, hot == Part::Check, down == Part::Check, true);
                         }
                     }
                     El::Input(i) => {
@@ -428,10 +429,10 @@ impl Dialog {
             }
         });
         if let Some(p) = &self.primary {
-            button(cx, self.b1, p, true, self.enabled(), hot == Part::Primary, down == Part::Primary, self.focus == Part::Primary);
+            button(cx, K::Part(Part::Primary), self.b1, p, true, self.enabled(), hot == Part::Primary, down == Part::Primary, self.focus == Part::Primary);
         }
         if !self.close.is_empty() {
-            button(cx, self.b2, &self.close, false, true, hot == Part::Close, down == Part::Close, self.focus == Part::Close);
+            button(cx, K::Part(Part::Close), self.b2, &self.close, false, true, hot == Part::Close, down == Part::Close, self.focus == Part::Close);
         }
     }
 }
@@ -503,9 +504,10 @@ fn focus_ring(cx: &mut Cx, r: Rect) {
     cx.cv.round_stroke(r.inset(-i, -i, -i, -i), 5.0 * cx.s, cx.s, Color(b));
     cx.cv.round_stroke(r.inset(-o, -o, -o, -o), 7.0 * cx.s, 2.0 * cx.s, Color(a));
 }
-pub fn button(cx: &mut Cx, r: Rect, label: &str, primary: bool, on: bool, hot: bool, down: bool, focus: bool) {
+pub fn button(cx: &mut Cx, id: K, r: Rect, label: &str, primary: bool, on: bool, hot: bool, down: bool, focus: bool) {
     let (th, st) = (cx.th, state(on, hot, down));
-    let (k, c) = if primary { (accent(th, st), accent_ink(th, st)) } else { (neutral(th, st), ink(th, st)) };
+    let (mut k, c) = if primary { (accent(th, st), accent_ink(th, st)) } else { (neutral(th, st), ink(th, st)) };
+    k.fill = anim::fill(id, k.fill, r);
     skin(cx, r, &k);
     // Layout rounding puts centred text on a whole pixel.
     let x = (r.w - cx.tx.width(label, font::X14).ceil() as i32 + 1) / 2;
@@ -514,18 +516,22 @@ pub fn button(cx: &mut Cx, r: Rect, label: &str, primary: bool, on: bool, hot: b
         focus_ring(cx, r);
     }
 }
-pub fn combo(cx: &mut Cx, r: Rect, label: &str, hot: bool, down: bool) {
+pub fn combo(cx: &mut Cx, r: Rect, label: &str, hot: bool, down: bool, dip: f32, o: f32) {
     let (th, st) = (cx.th, state(true, hot, down));
     skin(cx, r, &neutral(th, st));
-    cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(12), r.y + cx.d(6), r.w, cx.d(20)), label, font::X14, ink(th, st), Al::L);
-    cx.tx.draw(cx.cv, Rect::new(r.r() - cx.d(26), r.y, cx.d(12), r.h), "\u{E70D}", font::I10, ink(th, 2), Al::C);
+    cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(12), r.y + cx.d(6), r.w, cx.d(20)), label, font::X14, ink(th, st).alpha(o), Al::L);
+    let q = Rect::new(r.r() - cx.d(26), r.y, cx.d(12), r.h);
+    if dip == 0.0 {
+        return cx.tx.draw(cx.cv, q, "\u{E70D}", font::I10, ink(th, 2), Al::C);
+    }
+    let l = cx.layer(q, |cx| cx.tx.draw(cx.cv, q, "\u{E70D}", font::I10, ink(th, 2), Al::C));
+    cx.cv.put(&l, Put { dy: dip * cx.s, fine: true, ..Put::default() });
 }
 /// The square button that opens and closes an expander.
-pub fn chevron(cx: &mut Cx, r: Rect, open: bool, hot: bool, down: bool) {
+pub fn chevron(cx: &mut Cx, id: K, r: Rect, open: bool, hot: bool, down: bool) {
     let (th, st) = (cx.th, state(true, hot, down));
-    if hot {
-        cx.cv.round(r, 4.0 * cx.s, neutral(th, st).fill);
-    }
+    let c = anim::fill(id, if hot { neutral(th, st).fill } else { Color::CLEAR }, r);
+    cx.cv.round(r, 4.0 * cx.s, c);
     cx.tx.draw(cx.cv, r, if open { "\u{E70E}" } else { "\u{E70D}" }, Font { px: 14.0, ..font::I12 }, ink(th, st), Al::C);
 }
 pub fn link(cx: &mut Cx, r: Rect, label: &str, f: Font, hot: bool, down: bool) {
@@ -558,16 +564,21 @@ fn shadow(cx: &mut Cx, r: Rect, rad: f32, n: i32) {
         cx.cv.round(Rect::new(r.x - g, r.y - g + cx.d(n), r.w + 2 * g, r.h + 2 * g), rad + g as f32, Color::rgb(0).alpha(if cx.th.dark { 0.045 } else { 0.025 }));
     }
 }
-pub fn checkbox(cx: &mut Cx, r: Rect, label: &str, on: bool, hot: bool, down: bool, enabled: bool) {
+pub fn checkbox(cx: &mut Cx, id: K, r: Rect, label: &str, on: bool, hot: bool, down: bool, enabled: bool) {
     let (th, st) = (cx.th, state(enabled, hot, down));
     let n = cx.d(20);
     let b = Rect::new(r.x, r.y + (r.h - n) / 2, n, n);
     let rad = 4.0 * cx.s;
+    let drawn = anim::check(id, on, b);
     if on {
         cx.cv.round(b, rad, accent(th, st).fill);
+        // A new check mark is drawn from left to right: the short stroke is a third of its way.
+        let x = if drawn < 0.3325 { drawn / 0.3325 * 0.333 } else { 0.333 + (drawn - 0.3325) / 0.6675 * 0.667 };
+        let part = if drawn < 1.0 { Rect { w: cx.d(3) + (x * 14.0 * cx.s).round() as i32, ..b } } else { b };
         // The animated check mark is a little bolder than its font glyph.
         for a in [1.0, 0.7] {
-            cx.tx.draw(cx.cv, b, "\u{E73E}", font::I12, accent_ink(th, st).alpha(a), Al::C);
+            let tx = &mut *cx.tx;
+            cx.cv.with_clip(part, |cv| tx.draw(cv, b, "\u{E73E}", font::I12, accent_ink(th, st).alpha(a), Al::C));
         }
     } else {
         let (f, l) = if th.dark {

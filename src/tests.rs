@@ -405,3 +405,77 @@ fn lists_rest_while_unseen() {
     let c = next(600).expect("at once");
     assert!(!Arc::ptr_eq(&b.procs, &c.procs) && c.perf.ticks == b.perf.ticks);
 }
+
+#[test]
+fn motion_follows_the_winui_definitions() {
+    use crate::anim::*;
+    use crate::app::Id;
+    use crate::gfx::{Color, Rect};
+    let near = |a: f32, b: f32| assert!((a - b).abs() < 0.05, "{a} is not {b}");
+    // CSS calls this curve cubic-bezier(.25,.1,.25,1); its middle is well known.
+    near(ease([0.25, 0.1, 0.25, 1.0], 0.5), 0.802);
+    // Down: the lower edge leaves first, the upper one follows. Up: the other way round.
+    assert_eq!(pill(100.0, 180.0, 16.0, 0.0), (100.0, 116.0));
+    let (a, b) = pill(100.0, 180.0, 16.0, 120.0);
+    assert!(a == 100.0 && b > 116.0 && b < 196.0);
+    let (a, b) = pill(100.0, 180.0, 16.0, 200.0);
+    near(b, 196.0);
+    assert!((100.0..102.0).contains(&a));
+    let (a, b) = pill(100.0, 180.0, 16.0, 600.0);
+    (near(a, 180.0), near(b, 196.0));
+    let (a, b) = pill(180.0, 100.0, 16.0, 200.0);
+    near(a, 100.0);
+    assert!((194.0..196.1).contains(&b));
+    // A list opens around its chosen item and ends up whole.
+    let (a, b) = split(200.0, -80.0, 0.0, true);
+    assert!(a < 20.0 && b > 20.0 && b < 120.0);
+    let (a, b) = split(200.0, -80.0, 250.0, true);
+    assert!(a <= 0.0 && b >= 199.9);
+
+    // Off: everything is where it belongs at once.
+    let (k, r, on) = (K::Id(Id::More), Rect::new(0, 0, 9, 9), Color(0x80ffffff));
+    assert_eq!(fill(k, on, r), on);
+    assert!(!start(K::Pill, 600.0, r) && ms(K::Pill).is_none() && !busy());
+
+    enable(true);
+    let frame = || {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        clock();
+    };
+    assert_eq!(fill(k, Color::CLEAR, r), Color::CLEAR);
+    assert!(!busy());
+    assert_eq!(fill(k, on, r).a(), 0);
+    let (mut last, mut n) = (0, 0);
+    loop {
+        frame();
+        let c = fill(k, on, r);
+        assert!(c.a() >= last);
+        n += (c.a() > last && c.a() < on.a()) as u32;
+        last = c.a();
+        if step().is_empty() {
+            break;
+        }
+    }
+    assert!(n > 2, "faded in {n} steps");
+    assert!(fill(k, on, r) == on && !busy());
+
+    // Held icons rest in their pressed look without asking for frames.
+    let g = Id::Nav(crate::settings::Page::Settings);
+    press(g, true, r);
+    frame();
+    while !step().is_empty() {
+        frame();
+    }
+    near(gear(g), -20.0);
+    assert!(!busy());
+    press(g, false, r);
+    frame();
+    // The first picture still shows the pressed look.
+    near(gear(g), -20.0);
+    frame();
+    assert!(gear(g) > -20.0 && busy());
+    while !step().is_empty() {
+        frame();
+    }
+    assert!(gear(g) == 0.0 && !busy());
+}

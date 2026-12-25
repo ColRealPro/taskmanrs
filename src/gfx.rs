@@ -214,6 +214,19 @@ impl Canvas {
     pub fn round(&mut self, r: Rect, rad: f32, c: Color) {
         self.round4(r, [rad; 4], c)
     }
+    /// As `round` for edges between pixels, used by things in motion.
+    pub fn roundf(&mut self, x: f32, y: f32, w: f32, h: f32, rad: f32, c: Color) {
+        let r = Rect::new(x.floor() as i32, y.floor() as i32, w.ceil() as i32 + 1, h.ceil() as i32 + 1).inter(&self.clip);
+        let rad = rad.min(w / 2.0).min(h / 2.0);
+        for py in r.y..r.b() {
+            for px in r.x..r.r() {
+                let dx = (px as f32 + 0.5 - x - w / 2.0).abs() - w / 2.0 + rad;
+                let dy = (py as f32 + 0.5 - y - h / 2.0).abs() - h / 2.0 + rad;
+                let d = dx.max(0.0).hypot(dy.max(0.0)) + dx.max(dy).min(0.0) - rad;
+                self.px(px, py, c, 0.5 - d);
+            }
+        }
+    }
     /// 1-device-pixel-class stroke along the inside of a rounded rect.
     pub fn round_stroke(&mut self, r: Rect, rad: f32, t: f32, c: Color) {
         if !self.visible(r) || c.a() == 0 {
@@ -270,6 +283,95 @@ impl Canvas {
                     s = scale_px(s, o);
                 }
                 row[xx as usize] = over(row[xx as usize], s);
+            }
+        }
+    }
+}
+
+/// Something painted aside, to be moved, turned or faded as a whole.
+pub struct Layer {
+    pub r: Rect,
+    /// Pixels per row; rows start at the window's left edge
+    pub w: i32,
+    pub px: Vec<u32>,
+}
+/// How a layer is put back: offset, size and angle around a point, opacity.
+#[derive(Clone, Copy)]
+pub struct Put {
+    pub dx: f32,
+    pub dy: f32,
+    pub scale: f32,
+    pub deg: f32,
+    pub at: (f32, f32),
+    pub o: f32,
+    /// Move by parts of a pixel
+    pub fine: bool,
+}
+impl Default for Put {
+    fn default() -> Self {
+        Put { dx: 0.0, dy: 0.0, scale: 1.0, deg: 0.0, at: (0.0, 0.0), o: 1.0, fine: false }
+    }
+}
+impl Layer {
+    /// The middle of what is drawn on it.
+    pub fn center(&self) -> (f32, f32) {
+        let (mut x, mut y, mut n) = (0.0, 0.0, 0.0f32);
+        for (i, p) in self.px.iter().enumerate().filter(|p| *p.1 != 0) {
+            let a = (p >> 24) as f32;
+            x += a * ((i as i32 % self.w) as f32 + 0.5);
+            y += a * ((i as i32 / self.w + self.r.y) as f32 + 0.5);
+            n += a;
+        }
+        (x / n.max(1.0), y / n.max(1.0))
+    }
+}
+impl Canvas {
+    pub fn put(&mut self, l: &Layer, t: Put) {
+        let o = (t.o.clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if o == 0 {
+            return;
+        }
+        let px = |x: i32, y: i32| if l.r.has(x, y) { l.px[((y - l.r.y) * l.w + x) as usize] } else { 0 };
+        if t.scale == 1.0 && t.deg == 0.0 && !t.fine {
+            // Text stays sharp on whole pixels.
+            let dy = t.dy.round() as i32;
+            let r = Rect { y: l.r.y + dy, ..l.r }.inter(&self.clip);
+            for y in r.y..r.b() {
+                let row = self.row(y);
+                for x in r.x..r.r() {
+                    let s = px(x, y - dy);
+                    if s != 0 {
+                        row[x as usize] = over(row[x as usize], if o < 255 { scale_px(s, o) } else { s });
+                    }
+                }
+            }
+            return;
+        }
+        let (sin, cos) = t.deg.to_radians().sin_cos();
+        let far = (l.r.w as f32).hypot(l.r.h as f32) * t.scale;
+        let b = if t.deg == 0.0 {
+            let f = |v: i32, c: f32| c + (v as f32 - c) * t.scale;
+            let (x0, y0) = ((f(l.r.x, t.at.0) + t.dx).floor() as i32 - 1, (f(l.r.y, t.at.1) + t.dy).floor() as i32 - 1);
+            Rect::new(x0, y0, (l.r.w as f32 * t.scale) as i32 + 3, (l.r.h as f32 * t.scale) as i32 + 3)
+        } else {
+            Rect::new((t.at.0 + t.dx - far) as i32, (t.at.1 + t.dy - far) as i32, 2 * far as i32, 2 * far as i32)
+        };
+        let r = b.inter(&self.clip);
+        for y in r.y..r.b() {
+            for x in r.x..r.r() {
+                let (dx, dy) = ((x as f32 + 0.5 - t.dx - t.at.0) / t.scale, (y as f32 + 0.5 - t.dy - t.at.1) / t.scale);
+                let (sx, sy) = (t.at.0 + dx * cos + dy * sin - 0.5, t.at.1 - dx * sin + dy * cos - 0.5);
+                let (ix, iy) = (sx.floor(), sy.floor());
+                let (fx, fy) = (((sx - ix) * 255.0) as u32, ((sy - iy) * 255.0) as u32);
+                let (ix, iy) = (ix as i32, iy as i32);
+                let c = [px(ix, iy), px(ix + 1, iy), px(ix, iy + 1), px(ix + 1, iy + 1)];
+                if c == [0; 4] {
+                    continue;
+                }
+                let mix = |a: u32, b: u32, f: u32| scale_px(a, 255 - f).wrapping_add(scale_px(b, f));
+                let s = mix(mix(c[0], c[1], fx), mix(c[2], c[3], fx), fy);
+                let row = self.row(y);
+                row[x as usize] = over(row[x as usize], if o < 255 { scale_px(s, o) } else { s });
             }
         }
     }

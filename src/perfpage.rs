@@ -734,7 +734,7 @@ impl PerfUi {
             let room = r.h - 2 * bar;
             let h = (room as i64 * r.h as i64 / tot as i64) as i32;
             let y = t.y + bar + ((room - h) as i64 * self.side_scroll as i64 / (tot - r.h) as i64) as i32;
-            bar_thumb(cx, Rect::new(t.x, y, bar + 1, h), false, false);
+            bar_thumb(cx, Rect::new(t.x, y, bar + 1, h), false, false, 3);
         }
     }
 
@@ -867,7 +867,7 @@ impl PerfUi {
             let ty = r.y + m + (r.h - 2 * m - h) * self.scroll / (self.content_h - r.h).max(1);
             cx.cv.fill(track, th.scroll_track);
             self.zones.push((track, PHit::Bar));
-            bar_thumb(cx, Rect::new(track.x, ty, track.w, h), false, self.hover == PHit::Bar);
+            bar_thumb(cx, Rect::new(track.x, ty, track.w, h), false, self.hover == PHit::Bar, 4);
         }
     }
 

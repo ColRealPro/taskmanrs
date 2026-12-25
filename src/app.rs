@@ -1,4 +1,5 @@
 //! Window state, layout, painting and input.
+use crate::anim::{self, K};
 use crate::dialog::{self, Check, Dialog, Part};
 use crate::engine::*;
 use crate::gfx::*;
@@ -104,8 +105,86 @@ struct Fly {
     hot: usize,
     down: bool,
     r: Rect,
+    glyphs: Vec<&'static str>,
+}
+impl Drop {
+    /// How far the chosen item is from the middle of the list.
+    fn off(&self, s: f32) -> f32 {
+        (23.5 + 37.0 * self.sel as f32) * s - self.r.h as f32 / 2.0
+    }
+    fn paint(&self, cx: &mut Cx) {
+        let th = cx.th;
+        dialog::flyout(cx, self.r);
+        for (i, (t, _)) in self.items.iter().enumerate() {
+            let q = Rect::new(self.r.x + cx.d(6), self.r.y + cx.d(7 + 37 * i as i32), self.r.w - cx.d(12), cx.d(33));
+            let sel = i == self.sel;
+            if sel || i == self.hot {
+                cx.cv.round(q, 3.0 * cx.s, if sel && i != self.hot { th.nav_sel } else { th.nav_hover });
+            }
+            if sel {
+                cx.cv.round(Rect::new(q.x + cx.d(1), q.y + cx.d(9), cx.d(3), cx.d(16)), 1.5 * cx.s, th.accent);
+            }
+            cx.tx.draw_top(cx.cv, Rect::new(q.x + cx.d(12), q.y + cx.d(6), q.w, cx.d(19)), t, font::X14, th.text, Al::L);
+        }
+    }
 }
 impl Fly {
+    /// `open` runs from 0 to 1. The View menu grows down from half its height with its
+    /// items on the lower edge, the overflow list slides out from under the command bar.
+    fn paint(&self, cx: &mut Cx, open: f32) {
+        let th = cx.th;
+        let hid = (self.r.h as f32 * (1.0 - open) * if self.view { 0.5 } else { 1.0 }).round() as i32;
+        let r = Rect { y: self.r.y - hid, ..self.r };
+        let (frame, clip) = if self.view { (Rect { h: self.r.h - hid, ..self.r }, cx.cv.clip) } else { (r, Rect { h: i32::MAX / 2, ..self.r }.inset(-cx.d(30), 0, -cx.d(30), 0)) };
+        let (tx, s, icons, ipx) = (&mut *cx.tx, cx.s, cx.icons, cx.ipx);
+        let clip = if hid == 0 { cx.cv.clip } else { clip };
+        cx.cv.with_clip(clip, |cv| {
+            let cx = &mut Cx { cv, tx, th, s, icons, ipx };
+            dialog::flyout(cx, frame);
+            if !self.view {
+                cx.cv.round_stroke(frame, 8.0 * cx.s, cx.s, Color(if th.dark { 0x33000000 } else { 0x15000000 }));
+            }
+            let (tx, inner) = (&mut *cx.tx, if hid == 0 { cx.cv.clip } else { frame });
+            cx.cv.with_clip(inner, |cv| self.items(&mut Cx { cv, tx, th, s, icons, ipx }, r));
+        });
+    }
+    fn items(&self, cx: &mut Cx, r: Rect) {
+        let th = cx.th;
+        let l = cx.d(1).max(1);
+        for (i, m) in self.items.iter().enumerate() {
+            let q = Rect::new(r.x + l, r.y + cx.d(self.top(i)), r.w - 2 * l, cx.d(self.height(i)));
+            let (t, cmd, on, tick) = match m {
+                MI::Item(t, c, on, tick) | MI::Radio(t, c, on, tick) => (t, Some(*c), *on, *tick),
+                MI::Sub(t, _, on) => (t, None, *on, false),
+                MI::Sep => {
+                    cx.cv.fill(Rect::new(q.x, q.y + cx.d(4), q.w, l), Color(if th.dark { 0x15ffffff } else { 0x0f000000 }));
+                    continue;
+                }
+            };
+            if on && i == self.hot {
+                let g = if self.view { cx.d(2) } else { 0 };
+                let c = if th.dark { [0x0fffffff, 0x0affffff] } else { [0x09000000, 0x06000000] };
+                cx.cv.round(Rect::new(q.x + cx.d(4), q.y + g, q.w - cx.d(8), q.h - 2 * g), 4.0 * cx.s, Color(c[self.down as usize]));
+            }
+            let (ink, dim) = (dialog::ink(th, if on { 0 } else { 3 }), dialog::ink(th, if on { 2 } else { 3 }));
+            let (t, key) = t.split_once('\t').unwrap_or((t, ""));
+            let x = cx.d(if self.view { 43 } else { 38 });
+            cx.tx.draw(cx.cv, Rect::new(q.x + x, q.y, q.w - x, q.h), &t.replace('&', ""), font::X14, ink, Al::L);
+            if self.view {
+                if tick {
+                    cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(15), q.y, cx.d(12), q.h), "\u{E73E}", font::I12, dim, Al::C);
+                }
+                continue;
+            }
+            cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(12), q.y, cx.d(16), q.h), self.glyphs[i], font::I16, ink, Al::C);
+            let e = Rect::new(q.x, q.y, q.w - cx.d(12), q.h);
+            if cmd.is_none() {
+                cx.tx.draw(cx.cv, e, "\u{E974}", font::I12, dim, Al::R);
+            } else {
+                cx.tx.draw(cx.cv, e, key, font::X12, dim, Al::R);
+            }
+        }
+    }
     fn height(&self, i: usize) -> i32 {
         if matches!(self.items[i], MI::Sep) { 9 } else if self.view { 40 } else { 32 }
     }
@@ -115,6 +194,22 @@ impl Fly {
     fn on(&self, i: usize) -> bool {
         matches!(self.items.get(i), Some(MI::Item(_, _, true, _) | MI::Sub(_, _, true)))
     }
+}
+/// What is closing keeps its last look while it goes.
+struct Ghost {
+    id: u32,
+    layer: Layer,
+    r: Rect,
+    how: Leave,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Leave {
+    Dialog,
+    /// Combo box list, with the chosen item's distance from the middle
+    Drop(f32),
+    /// Slides back up under the command bar
+    Slide,
+    Fade(f32),
 }
 struct Button {
     glyph: &'static str,
@@ -164,6 +259,9 @@ pub struct App {
     pub dlg: Option<Dialog>,
     drop: Option<Drop>,
     fly: Option<Fly>,
+    ghosts: Vec<Ghost>,
+    /// Between which heights the rail's selection bar is moving
+    pill: (f32, f32),
     pub perf: PerfUi,
     pub modal: Vec<Modal>,
     pub active: bool,
@@ -223,7 +321,7 @@ impl App {
         let flat = lists[0].sort != c::NAME;
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
-            overflow: Vec::new(), dlg: None, drop: None, fly: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
+            overflow: Vec::new(), dlg: None, drop: None, fly: None, ghosts: Vec::new(), pill: (0.0, 0.0), perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
             replaced: replace::State::Off, replacing: false, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()),
             dirty: true, buf: Vec::new(), bufdc: None,
         }
@@ -398,6 +496,13 @@ impl App {
         if self.page == p {
             return;
         }
+        let y = |p| self.wid.iter().find(|w| w.id == Id::Nav(p)).map(|w| (w.r.y + (w.r.h - self.d(16)) / 2) as f32);
+        if let (Some(a), Some(b)) = (y(self.page), y(p)) {
+            let (x, w) = (self.d(5), self.d(3));
+            self.pill = (a, b);
+            anim::start(K::Pill, 600.0, Rect::new(x, a.min(b) as i32 - 1, w, (a - b).abs() as i32 + self.d(16) + 2));
+        }
+        anim::forget();
         self.page = p;
         self.eng.need_users.store(p == Page::Users, std::sync::atomic::Ordering::Relaxed);
         self.hot = Id::None;
@@ -465,8 +570,75 @@ impl App {
         self.rebuild();
         self.inv();
     }
+    /// The next step of whatever is moving.
+    pub fn frame(&mut self) {
+        for r in anim::step() {
+            self.inv_rect(r);
+        }
+        self.ghosts.retain(|g| anim::ms(K::Ghost(g.id)).is_some());
+    }
+    /// Keeps the look of something that closes, painted by `f` within `r`.
+    fn leave(&mut self, r: Rect, how: Leave, f: impl FnOnce(&mut Cx)) {
+        let id = self.ghosts.last().map_or(0, |g| g.id + 1);
+        let ms = match how {
+            Leave::Dialog => 83.0,
+            Leave::Drop(_) | Leave::Slide => 167.0,
+            Leave::Fade(ms) => ms,
+        };
+        let win = Rect::new(0, 0, self.w, self.h);
+        let q = r.inset(-self.d(34), -self.d(34), -self.d(34), -self.d(42)).inter(&win);
+        if !self.visible || !anim::start(K::Ghost(id), ms, if how == Leave::Dialog { win } else { q }) {
+            return;
+        }
+        let eng = self.eng.clone();
+        let icons = eng.icons.lock().unwrap();
+        let mut none = Canvas { buf: std::ptr::null_mut(), w: 0, h: 0, oy: 0, clip: Rect::default() };
+        let layer = Cx { cv: &mut none, tx: &mut self.tx, th: &self.th, s: self.s, icons: &icons, ipx: self.icon_px }.layer(q, f);
+        self.ghosts.push(Ghost { id, layer, r, how });
+    }
+    fn draw_ghosts(&self, cx: &mut Cx) {
+        for g in &self.ghosts {
+            let Some(t) = anim::ms(K::Ghost(g.id)) else { continue };
+            let (r, h) = (g.r, g.r.h as f32);
+            match g.how {
+                Leave::Dialog => {
+                    let o = 1.0 - t / 83.0;
+                    cx.cv.fill(Rect::new(0, 0, self.w, self.h), Color::rgb(0).alpha(0.30 * o));
+                    cx.cv.put(&g.layer, Put { scale: 1.0 + 0.05 * anim::ease(anim::OUT, t / 167.0), o, at: mid(r), ..Put::default() });
+                }
+                Leave::Drop(off) => {
+                    let o = 1.0 - (t - 84.0) / 83.0;
+                    cx.cv.with_clip(self.split_clip(r, off, t, false), |cv| cv.put(&g.layer, Put { o, ..Put::default() }));
+                }
+                Leave::Slide => {
+                    let dy = -h * anim::ease(anim::OUT, t / 167.0);
+                    cx.cv.with_clip(Rect::new(0, r.y, self.w, self.h), |cv| cv.put(&g.layer, Put { dy, ..Put::default() }));
+                }
+                Leave::Fade(ms) => cx.cv.put(&g.layer, Put { o: 1.0 - t / ms, ..Put::default() }),
+            }
+        }
+    }
+    /// The visible band of a combo box list while it opens or closes.
+    fn split_clip(&self, r: Rect, off: f32, t: f32, open: bool) -> Rect {
+        let (a, b) = anim::split(r.h as f32, off, t, open);
+        // The shadow belongs to an edge once that has been reached.
+        let g = self.d(18);
+        let y0 = if a <= 0.0 { r.y - g } else { r.y + a.round() as i32 };
+        let y1 = if b >= r.h as f32 { r.b() + g } else { r.y + b.round() as i32 };
+        Rect::new(r.x - g, y0, r.w + 2 * g, y1 - y0)
+    }
+    /// Hands the state of the mouse button to the icons that react to it.
+    fn icons(&mut self) {
+        for w in self.wid.iter().filter(|w| matches!(w.id, Id::Burger | Id::Nav(Page::Settings) | Id::Combo(_))) {
+            anim::press(w.id, self.down == w.id && self.hot == w.id, w.r);
+        }
+    }
     /// Caret blink and progress animation; false stops the timer.
     pub fn tick(&mut self) -> bool {
+        if anim::busy() {
+            self.frame();
+            return true;
+        }
         if self.needs_tick() {
             if let Some(d) = &self.dlg {
                 self.inv_rect(d.rect);
@@ -593,6 +765,41 @@ impl App {
                 }
                 "header" => self.popup(self.header_menu(n as u16), None),
                 "inactive" => self.active = false,
+                // Remember how everything looks, then show what comes after at a given millisecond.
+                "still" => {
+                    anim::freeze(n as f32);
+                    self.layout();
+                    self.render();
+                }
+                "at" => anim::freeze(n as f32),
+                "over" | "hold" => {
+                    let at = match v {
+                        "burger" => Id::Burger,
+                        "gear" => Id::Nav(Page::Settings),
+                        "more" => Id::More,
+                        "combo" => Id::Combo(0),
+                        _ => self.wid.iter().filter(|w| matches!(w.id, Id::Cmd(_)) && w.on).nth(n as usize).map_or(Id::None, |w| w.id),
+                    };
+                    self.hot = at;
+                    self.down = if k == "hold" { at } else { Id::None };
+                    self.icons();
+                }
+                "go" => self.go(PAGES.get(n as usize).copied().unwrap_or(Page::Settings)),
+                "tap" => {
+                    let id = match v {
+                        "more" => Id::More,
+                        "burger" => Id::Burger,
+                        _ if n >= 200 => Id::SetCheck((n - 200) as u8),
+                        _ if n >= 100 => Id::Card((n - 100) as u8),
+                        _ => Id::Combo(n as u8),
+                    };
+                    self.click(id);
+                }
+                "shut" => {
+                    self.fly_close();
+                    self.drop_pick(None);
+                    self.close_dialog(false);
+                }
                 "keys" => v.split(',').filter_map(|k| k.parse().ok()).for_each(|k| {
                     self.key(k, false, false, false);
                 }),
@@ -1054,6 +1261,7 @@ impl App {
 
     // ---- painting -----------------------------------------------------------------------
     pub fn paint(&mut self, hdc: HDC, dirty: Rect) {
+        anim::clock();
         // A band buffer keeps memory flat no matter how large the window is.
         let bh = self.h.min((3 << 18) / self.w.max(1)).max(64);
         let need = self.bufdc.is_none_or(|b| b.3 < self.w || b.4 < bh || b.3 > self.w + 256 || b.4 > bh * 2 + 64);
@@ -1147,12 +1355,33 @@ impl App {
                 self.draw_body(&mut c2, b);
             });
         }
+        self.draw_ghosts(cx);
         self.draw_drop(cx);
         self.draw_fly(cx);
         if let Some(d) = &mut self.dlg {
-            d.paint(cx, win);
+            let t = anim::ms(K::Dialog);
+            let o = t.map_or(1.0, |t| (t / 83.0).min(1.0));
+            cx.cv.fill(win, Color::rgb(0).alpha(0.30 * o));
+            if let Some(t) = t {
+                let q = d.rect.inset(-cx.d(34), -cx.d(34), -cx.d(34), -cx.d(42)).inter(&win);
+                if cx.cv.visible(q.inset(-q.w / 32, -q.h / 32, -q.w / 32, -q.h / 32)) {
+                    let l = cx.layer(q, |cx| d.paint(cx));
+                    cx.cv.put(&l, Put { scale: 1.05 - 0.05 * anim::ease(anim::OUT, t / 250.0), o, at: mid(d.rect), ..Put::default() });
+                }
+            } else {
+                d.paint(cx);
+            }
         }
-        self.draw_bubble(cx);
+        if let Some((r, l)) = &self.bubble {
+            match anim::ms(K::Bubble) {
+                Some(t) => {
+                    let q = r.inset(-cx.d(8), -cx.d(8), -cx.d(8), -cx.d(8));
+                    let l = cx.layer(q, |cx| draw_bubble(cx, *r, l));
+                    cx.cv.put(&l, Put { o: t / 167.0, ..Put::default() });
+                }
+                None => draw_bubble(cx, *r, l),
+            }
+        }
     }
     fn draw_title(&mut self, cx: &mut Cx) {
         let th = cx.th;
@@ -1190,6 +1419,7 @@ impl App {
     fn draw_nav(&mut self, cx: &mut Cx) {
         let th = cx.th;
         let open = self.st.nav_open != 0;
+        let moving = anim::ms(K::Pill);
         for w in &self.wid {
             let (glyph, label, sel) = match w.id {
                 Id::Burger => ("\u{E700}", "", false),
@@ -1217,7 +1447,7 @@ impl App {
             if sel || hot {
                 cx.cv.round(w.r, 4.0 * cx.s, if sel && hot { th.ctl_hover } else { th.nav_sel });
             }
-            if sel {
+            if sel && moving.is_none() {
                 let h = cx.d(16);
                 cx.cv.round(Rect::new(w.r.x, w.r.y + (w.r.h - h) / 2, cx.d(3), h), 1.5 * cx.s, th.accent);
             }
@@ -1226,12 +1456,25 @@ impl App {
                 // The animated hamburger rests on slightly tighter bars than its font glyph.
                 Id::Burger => {
                     let t = cx.d(1).max(1);
+                    let b = 0.65 * t as f32 + anim::burger() * cx.s;
+                    let (x0, x1) = ((g.x + cx.d(12)) as f32 + b, (g.x + cx.d(28)) as f32 - b);
                     for (y, a) in [(13, 0.88), (17, 0.25), (18, 0.63), (22, 0.88)] {
-                        cx.cv.fill(Rect::new(g.x + cx.d(12) + t, g.y + cx.d(y), cx.d(16) - 2 * t, t), th.text.alpha(a));
-                        for x in [g.x + cx.d(12), g.x + cx.d(28) - t] {
-                            cx.cv.fill(Rect::new(x, g.y + cx.d(y), t, t), th.text.alpha(a * 0.35));
+                        for y in g.y + cx.d(y)..g.y + cx.d(y) + t {
+                            for x in x0 as i32..=x1 as i32 {
+                                let part = (x1.min(x as f32 + 1.0) - x0.max(x as f32)).clamp(0.0, 1.0);
+                                cx.cv.px(x, y, th.text.alpha(a), part);
+                            }
                         }
                     }
+                }
+                Id::Nav(Page::Settings) if anim::gear(w.id) != 0.0 => {
+                    // Turned from twice the size to stay crisp.
+                    let q = Rect { w: 2 * g.w, h: 2 * g.h, ..g };
+                    let f = Font { px: 2.0 * font::I15.px, ..font::I15 };
+                    let l = cx.layer(q, |cx| cx.tx.draw(cx.cv, q, glyph, f, th.text.alpha(0.95), Al::C));
+                    let (at, big, small) = (l.center(), mid(q), mid(g));
+                    let to = |a: f32, b: f32, s: f32| s + (a - b) / 2.0 - a;
+                    cx.cv.put(&l, Put { dx: to(at.0, big.0, small.0), dy: to(at.1, big.1, small.1), scale: 0.5, deg: anim::gear(w.id), at, ..Put::default() });
                 }
                 Id::Nav(Page::Settings) => cx.tx.draw(cx.cv, g, glyph, font::I15, th.text.alpha(0.95), Al::C),
                 _ => cx.tx.draw(cx.cv, g, glyph, font::I16, th.text, Al::C),
@@ -1239,6 +1482,10 @@ impl App {
             if open && !label.is_empty() {
                 cx.tx.draw(cx.cv, Rect::new(w.r.x + cx.d(44), w.r.y, w.r.w - cx.d(48), w.r.h), label, font::X14, th.text, Al::L);
             }
+        }
+        if let Some(t) = moving {
+            let (y0, y1) = anim::pill(self.pill.0, self.pill.1, cx.d(16) as f32, t);
+            cx.cv.roundf(cx.d(5) as f32, y0, cx.d(3) as f32, y1 - y0, 1.5 * cx.s, th.accent);
         }
     }
     fn draw_header(&mut self, cx: &mut Cx) {
@@ -1265,9 +1512,9 @@ impl App {
             match w.id {
                 Id::Cmd(cmd) if !settings => {
                     let Some(b) = btns.iter().find(|b| b.cmd == cmd) else { continue };
-                    if hot {
-                        cx.cv.round(r, 4.0 * cx.s, if self.down == w.id { th.nav_hover.alpha(0.6) } else { th.nav_hover });
-                    }
+                    let bg = if !hot { Color::CLEAR } else if self.down == w.id { th.nav_hover.alpha(0.6) } else { th.nav_hover };
+                    let bg = anim::fill(K::Id(w.id), bg, r);
+                    cx.cv.round(r, 4.0 * cx.s, bg);
                     let col = if w.on { th.text } else { th.disabled };
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(12), r.y, cx.d(16), r.h), b.glyph, font::I16, col, Al::C);
                     cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(36), r.y, r.w, r.h), b.label, font::X12, col, Al::L);
@@ -1279,9 +1526,8 @@ impl App {
                     }
                 }
                 Id::More => {
-                    if hot {
-                        cx.cv.round(r, 4.0 * cx.s, th.nav_hover);
-                    }
+                    let c = anim::fill(K::Id(w.id), if hot { th.nav_hover } else { Color::CLEAR }, r);
+                    cx.cv.round(r, 4.0 * cx.s, c);
                     cx.tx.draw(cx.cv, Rect::new(r.x, r.y + cx.d(1), r.w, r.h), "\u{E712}", font::I20, th.text, Al::C);
                 }
                 _ => {}
@@ -1349,7 +1595,7 @@ impl App {
                 cx.tx.draw(cx.cv, r(110, 28), "No filter results", font::X20S, th.text, Al::C);
                 cx.tx.draw(cx.cv, r(146, 20), "Try typing in a different name, publisher, or PID to filter.", font::X14, th.dim, Al::C);
                 if let Some(w) = self.wid.iter().find(|w| w.id == Id::ResetFilter) {
-                    dialog::button(cx, w.r, "Reset filter", false, true, self.hot == w.id, self.down == w.id, false);
+                    dialog::button(cx, K::Id(w.id), w.r, "Reset filter", false, true, self.hot == w.id, self.down == w.id, false);
                 }
             } else if self.page == Page::Startup && !self.start.is_empty() || self.page == Page::AppHistory && self.hist_state == 2 {
                 cx.tx.draw(cx.cv, r(8, 15), if self.page == Page::Startup { "There are no startup items to display" } else { "No data available" }, font::UI, th.label, Al::C);
@@ -1357,13 +1603,34 @@ impl App {
         }
     }
     fn draw_settings(&mut self, cx: &mut Cx) {
+        let mut flow = self.set_flow().into_iter().peekable();
+        while let Some((r, e)) = flow.next() {
+            let fresh = match e {
+                SE::Card { id, open: Some(true), .. } => anim::ms(K::Card(id)),
+                _ => None,
+            };
+            self.draw_se(cx, r, e);
+            // The options of a card that was just opened drop into place (PopInThemeAnimation).
+            if let Some(t) = fresh {
+                let mut v = Vec::new();
+                while let Some(x) = flow.next_if(|x| matches!(x.1, SE::Check(..) | SE::End(_))) {
+                    v.push(x);
+                }
+                let q = v.iter().fold(r, |a, x| Rect { h: x.0.b() - a.y, ..a }).inset(0, r.h, 0, 0);
+                let l = cx.layer(q, |cx| v.into_iter().for_each(|(r, e)| self.draw_se(cx, r, e)));
+                let dy = -50.0 * cx.s * (1.0 - anim::ease(anim::THEME, t / 367.0));
+                cx.cv.put(&l, Put { dy, o: (t - 83.0) / 83.0, ..Put::default() });
+            }
+        }
+        if let Some(t) = self.set_thumb().filter(|_| self.body().has(self.mouse.0, self.mouse.1) || self.drag != Drag::None) {
+            bar_thumb(cx, t, false, t.x <= self.mouse.0, 2);
+        }
+    }
+    fn draw_se(&mut self, cx: &mut Cx, r: Rect, e: SE) {
         let th = cx.th;
         let (l, rad) = (cx.d(1).max(1), 4.0 * cx.s);
         let sec = dialog::ink(th, 2);
-        for (r, e) in self.set_flow() {
-            if !cx.cv.visible(r) {
-                continue;
-            }
+        if cx.cv.visible(r) {
             match e {
                 SE::Head(t) => cx.tx.draw_top(cx.cv, r, t, font::X14S, th.text, Al::L),
                 SE::Card { id, glyph, title, desc, open, side } => {
@@ -1397,11 +1664,14 @@ impl App {
                     let (hot, down) = (self.hot == i, self.down == i);
                     if let Some(o) = open {
                         let q = Rect::new(r.r() - cx.d(41), r.y + (r.h - cx.d(32) + 1) / 2, cx.d(32), cx.d(32));
-                        dialog::chevron(cx, q, o, hot, down);
+                        dialog::chevron(cx, K::Id(i), q, o, hot, down);
                     } else if id == 8 {
-                        dialog::button(cx, q, side, false, true, hot, down, false);
+                        dialog::button(cx, K::Id(i), q, side, false, true, hot, down, false);
                     } else {
-                        dialog::combo(cx, q, side, hot, down);
+                        // The box shows its text again once the closing list lets go of it.
+                        let shut = self.ghosts.iter().filter(|g| matches!(g.how, Leave::Drop(_)) && g.r.has(q.x + q.w / 2, q.y + q.h / 2)).find_map(|g| anim::ms(K::Ghost(g.id)));
+                        let o = shut.map_or(1.0, |t| ((t - 84.0) / 83.0).clamp(0.0, 1.0));
+                        dialog::combo(cx, q, side, hot, down, anim::chevron(i), o);
                     }
                 }
                 SE::Check(i, t, _) => {
@@ -1409,74 +1679,26 @@ impl App {
                     let v = *self.check_val(i) != 0;
                     let id = Id::SetCheck(i);
                     let on = i != 8 || self.st.dump_hv != 0;
-                    dialog::checkbox(cx, Rect::new(r.x + cx.d(64), r.y + cx.d(8), r.w - cx.d(72), cx.d(32)), t, v, self.hot == id, self.down == id, on);
+                    dialog::checkbox(cx, K::Id(id), Rect::new(r.x + cx.d(64), r.y + cx.d(8), r.w - cx.d(72), cx.d(32)), t, v, self.hot == id, self.down == id, on);
                 }
                 SE::End(top) => cx.cv.with_clip(r, |cv| cv.round_stroke(Rect::new(r.x, top, r.w, r.b() - top), rad, l as f32, th.card_line)),
                 SE::Btn(c, t, _) => {
                     let id = Id::Cmd(c);
                     let on = self.wid.iter().any(|w| w.id == id && w.on);
-                    dialog::button(cx, r, t, false, on, self.hot == id, self.down == id, false);
+                    dialog::button(cx, K::Id(id), r, t, false, on, self.hot == id, self.down == id, false);
                 }
             }
-        }
-        if let Some(t) = self.set_thumb().filter(|_| self.body().has(self.mouse.0, self.mouse.1) || self.drag != Drag::None) {
-            bar_thumb(cx, t, false, t.x <= self.mouse.0);
         }
     }
     fn draw_drop(&self, cx: &mut Cx) {
-        let (Some(p), th) = (&self.drop, cx.th) else { return };
-        dialog::flyout(cx, p.r);
-        for (i, (t, _)) in p.items.iter().enumerate() {
-            let q = Rect::new(p.r.x + cx.d(6), p.r.y + cx.d(7 + 37 * i as i32), p.r.w - cx.d(12), cx.d(33));
-            let sel = i == p.sel;
-            if sel || i == p.hot {
-                cx.cv.round(q, 3.0 * cx.s, if sel && i != p.hot { th.nav_sel } else { th.nav_hover });
-            }
-            if sel {
-                cx.cv.round(Rect::new(q.x + cx.d(1), q.y + cx.d(9), cx.d(3), cx.d(16)), 1.5 * cx.s, th.accent);
-            }
-            cx.tx.draw_top(cx.cv, Rect::new(q.x + cx.d(12), q.y + cx.d(6), q.w, cx.d(19)), t, font::X14, th.text, Al::L);
-        }
+        let Some(p) = &self.drop else { return };
+        let clip = anim::ms(K::Drop).map_or(cx.cv.clip, |t| self.split_clip(p.r, p.off(cx.s), t, true));
+        let (tx, th, s, icons, ipx) = (&mut *cx.tx, cx.th, cx.s, cx.icons, cx.ipx);
+        cx.cv.with_clip(clip, |cv| p.paint(&mut Cx { cv, tx, th, s, icons, ipx }));
     }
     fn draw_fly(&self, cx: &mut Cx) {
-        let (Some(p), th) = (&self.fly, cx.th) else { return };
-        dialog::flyout(cx, p.r);
-        let l = cx.d(1).max(1);
-        if !p.view {
-            cx.cv.round_stroke(p.r, 8.0 * cx.s, cx.s, Color(if th.dark { 0x33000000 } else { 0x15000000 }));
-        }
-        for (i, m) in p.items.iter().enumerate() {
-            let q = Rect::new(p.r.x + l, p.r.y + cx.d(p.top(i)), p.r.w - 2 * l, cx.d(p.height(i)));
-            let (t, cmd, on, tick) = match m {
-                MI::Item(t, c, on, tick) | MI::Radio(t, c, on, tick) => (t, Some(*c), *on, *tick),
-                MI::Sub(t, _, on) => (t, None, *on, false),
-                MI::Sep => {
-                    cx.cv.fill(Rect::new(q.x, q.y + cx.d(4), q.w, l), Color(if th.dark { 0x15ffffff } else { 0x0f000000 }));
-                    continue;
-                }
-            };
-            if on && i == p.hot {
-                let g = if p.view { cx.d(2) } else { 0 };
-                let c = if th.dark { [0x0fffffff, 0x0affffff] } else { [0x09000000, 0x06000000] };
-                cx.cv.round(Rect::new(q.x + cx.d(4), q.y + g, q.w - cx.d(8), q.h - 2 * g), 4.0 * cx.s, Color(c[p.down as usize]));
-            }
-            let (ink, dim) = (dialog::ink(th, if on { 0 } else { 3 }), dialog::ink(th, if on { 2 } else { 3 }));
-            let (t, key) = t.split_once('\t').unwrap_or((t, ""));
-            let x = cx.d(if p.view { 43 } else { 38 });
-            cx.tx.draw(cx.cv, Rect::new(q.x + x, q.y, q.w - x, q.h), &t.replace('&', ""), font::X14, ink, Al::L);
-            if p.view {
-                if tick {
-                    cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(15), q.y, cx.d(12), q.h), "\u{E73E}", font::I12, dim, Al::C);
-                }
-                continue;
-            }
-            cx.tx.draw(cx.cv, Rect::new(q.x + cx.d(12), q.y, cx.d(16), q.h), cmd.map_or("", |c| self.fly_icon(c)), font::I16, ink, Al::C);
-            let e = Rect::new(q.x, q.y, q.w - cx.d(12), q.h);
-            if cmd.is_none() {
-                cx.tx.draw(cx.cv, e, "\u{E974}", font::I12, dim, Al::R);
-            } else {
-                cx.tx.draw(cx.cv, e, key, font::X12, dim, Al::R);
-            }
+        if let Some(p) = &self.fly {
+            p.paint(cx, anim::ms(K::Fly).map_or(1.0, |t| anim::ease(anim::OUT, t / 250.0)));
         }
     }
     fn fly_icon(&self, c: Cmd) -> &'static str {
@@ -1591,6 +1813,7 @@ impl App {
         for r in inv {
             self.inv_rect(r);
         }
+        self.icons();
         self.tip_xaml = tip == wt;
         self.set_tip(tip);
     }
@@ -1602,9 +1825,10 @@ impl App {
         }
     }
     fn hide_bubble(&mut self) {
-        if let Some((r, _)) = self.bubble.take() {
+        if let Some((r, l)) = self.bubble.take() {
             let g = self.d(8);
             self.inv_rect(r.inset(-g, -g, -g, -g));
+            self.leave(r, Leave::Fade(167.0), |cx| draw_bubble(cx, r, &l));
         }
     }
     /// The tip's timer fired. Returns whether a bubble opened, or None when a Win32 tooltip is due.
@@ -1624,15 +1848,9 @@ impl App {
         let r = Rect::new((x - w / 2).min(self.w - w).max(0), if up < 0 { y + self.d(20) } else { up }, w, h);
         self.bubble = Some((r, l));
         let g = self.d(8);
+        anim::start(K::Bubble, 167.0, r.inset(-g, -g, -g, -g));
         self.inv_rect(r.inset(-g, -g, -g, -g));
         Some(true)
-    }
-    fn draw_bubble(&self, cx: &mut Cx) {
-        let Some((r, l)) = &self.bubble else { return };
-        dialog::bubble(cx, *r);
-        for (i, t) in l.iter().enumerate() {
-            cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(10), r.y + cx.d(7 + 16 * i as i32), r.w, cx.d(16)), t, font::X12, dialog::ink(cx.th, 0), Al::L);
-        }
     }
     pub fn mouse_move(&mut self, x: i32, y: i32) {
         self.mouse = (x, y);
@@ -1805,6 +2023,8 @@ impl App {
         }
         if self.widget_at(x, y).is_some() {
             self.down = id;
+            self.hot = id;
+            self.icons();
             if id != Id::SearchClear && id != Id::SearchGo {
                 self.blur();
             }
@@ -1935,6 +2155,10 @@ impl App {
             _ => {}
         }
         let id = std::mem::replace(&mut self.down, Id::None);
+        self.icons();
+        if let Some(w) = self.wid.iter().find(|w| w.id == id) {
+            self.inv_rect(w.r);
+        }
         if id != Id::None && self.widget_at(x, y).is_some_and(|w| w.id == id && w.on) {
             self.click(id);
         }
@@ -1957,6 +2181,7 @@ impl App {
     pub fn cancel_drag(&mut self) {
         self.drag = Drag::None;
         self.down = Id::None;
+        self.icons();
         if let Some(l) = self.list_mut() {
             l.drag_col = None;
         }
@@ -1992,6 +2217,17 @@ impl App {
                 let k = match i { 3 => 0, 4 => 1, _ => 2 };
                 self.cards[k] = !self.cards[k];
                 self.layout();
+                if self.cards[k] {
+                    let mut card = false;
+                    let end = self.set_flow().into_iter().find(|(_, e)| {
+                        card |= matches!(e, SE::Card { id, .. } if *id == i);
+                        card && matches!(e, SE::End(_))
+                    });
+                    let up = self.d(50);
+                    if let Some((r, _)) = end {
+                        anim::start(K::Card(i), 367.0, r.inset(0, -up, 0, 0));
+                    }
+                }
                 self.inv_rect(self.body());
             }
             Id::Combo(i) => self.combo(i),
@@ -2389,11 +2625,14 @@ impl App {
         }
         let extra = if b > 0.0 { b + 36.0 * self.s } else { 0.0 };
         let w = (a + extra).ceil() as i32 + self.d(if view { 60 } else { 52 });
-        let mut p = Fly { items, view, hot: usize::MAX, down: false, r: Rect::new(0, 0, 0, 0) };
+        let glyphs = items.iter().map(|m| if let MI::Item(_, c, ..) | MI::Radio(_, c, ..) = m { self.fly_icon(*c) } else { "" }).collect();
+        let mut p = Fly { items, view, hot: usize::MAX, down: false, r: Rect::new(0, 0, 0, 0), glyphs };
         let h = self.d(p.top(p.items.len()) + if view { 3 } else { 5 });
         let x = if view { x } else { x - w };
         p.r = Rect::new(x.min(self.w - w).max(0), y.min(self.h - h).max(0), w, h);
         self.drop = None;
+        let g = self.d(18);
+        anim::start(K::Fly, 250.0, p.r.inset(-g, -g, -g, -g));
         self.fly = Some(p);
         self.set_tip(String::new());
         self.inv();
@@ -2411,9 +2650,13 @@ impl App {
     }
     pub fn fly_close(&mut self) {
         self.hide_bubble();
-        if self.fly.take().is_some() {
+        if let Some(p) = self.fly.take() {
             self.inv();
+            self.fly_gone(&p);
         }
+    }
+    fn fly_gone(&mut self, p: &Fly) {
+        self.leave(p.r, if p.view { Leave::Fade(83.0) } else { Leave::Slide }, |cx| p.paint(cx, 1.0));
     }
     fn fly_pick(&mut self, i: usize) {
         if !self.fly.as_ref().is_some_and(|p| p.on(i)) {
@@ -2421,6 +2664,7 @@ impl App {
         }
         let Some(mut p) = self.fly.take() else { return };
         self.inv();
+        self.fly_gone(&p);
         let y = p.r.y + self.d(p.top(i));
         match p.items.swap_remove(i) {
             MI::Item(_, c, ..) => self.cmd(c),
@@ -2443,7 +2687,10 @@ impl App {
         let h = self.d(37 * items.len() as i32 + 10);
         let x = q.x.min(self.w - w).max(0);
         let y = (q.y - self.d(7 + 37 * sel as i32)).min(self.h - h).max(0);
-        self.drop = Some(Drop { items, sel, hot: sel, r: Rect::new(x, y, w, h) });
+        let r = Rect::new(x, y, w, h);
+        let g = self.d(18);
+        anim::start(K::Drop, 250.0, r.inset(-g, -g, -g, -g));
+        self.drop = Some(Drop { items, sel, hot: sel, r });
         self.set_tip(String::new());
         self.inv();
     }
@@ -2456,6 +2703,7 @@ impl App {
     fn drop_pick(&mut self, i: Option<usize>) {
         let Some(p) = self.drop.take() else { return };
         self.inv();
+        self.leave(p.r, Leave::Drop(p.off(self.s)), |cx| p.paint(cx));
         if let Some(i) = i.filter(|i| *i != p.sel) {
             self.cmd(p.items[i].1);
         }
@@ -2735,12 +2983,18 @@ impl App {
             i.1.focus = true;
         }
         d.layout(&mut self.tx, Rect::new(0, 0, self.w, self.h), self.s);
+        let g = self.d(48);
+        anim::forget();
+        anim::start(K::Smoke, 83.0, Rect::new(0, 0, self.w, self.h));
+        anim::start(K::Dialog, 250.0, d.rect.inset(-g, -g, -g, -g));
         self.dlg = Some(d);
         self.inv();
     }
     pub fn close_dialog(&mut self, ok: bool) {
         if let Some(mut d) = self.dlg.take() {
             self.inv();
+            self.leave(d.rect, Leave::Dialog, |cx| d.paint(cx));
+            anim::forget();
             self.set_tip(String::new());
             if let Some(f) = if ok { d.done.take() } else { d.cancel.take() } {
                 f(self, &d);
@@ -3569,6 +3823,15 @@ impl App {
     }
 }
 type PCWSTR_ = windows::core::PCWSTR;
+fn draw_bubble(cx: &mut Cx, r: Rect, l: &[String]) {
+    dialog::bubble(cx, r);
+    for (i, t) in l.iter().enumerate() {
+        cx.tx.draw_top(cx.cv, Rect::new(r.x + cx.d(10), r.y + cx.d(7 + 16 * i as i32), r.w, cx.d(16)), t, font::X12, dialog::ink(cx.th, 0), Al::L);
+    }
+}
+fn mid(r: Rect) -> (f32, f32) {
+    (r.x as f32 + r.w as f32 / 2.0, r.y as f32 + r.h as f32 / 2.0)
+}
 fn cx_th(t: &Theme) -> &Theme {
     t
 }

@@ -1,4 +1,5 @@
 //! The virtual list used by every table page.
+use crate::anim;
 use crate::gfx::*;
 use crate::settings::Settings;
 use crate::theme::Theme;
@@ -13,6 +14,17 @@ pub struct Cx<'a> {
     pub ipx: i32,
 }
 impl Cx<'_> {
+    /// Paints aside. The layer holds whatever `f` draws inside `r`.
+    pub fn layer(&mut self, r: Rect, f: impl FnOnce(&mut Cx)) -> Layer {
+        let r = r.inter(&Rect::new(0, 0, i32::MAX / 2, i32::MAX / 2));
+        let w = if r.empty() { 0 } else { r.r() };
+        let mut px = vec![0u32; (w * r.h.max(0)) as usize];
+        let mut cv = Canvas { buf: px.as_mut_ptr(), w, h: r.h, oy: r.y, clip: r };
+        if w > 0 {
+            f(&mut Cx { cv: &mut cv, tx: self.tx, th: self.th, s: self.s, icons: self.icons, ipx: self.ipx });
+        }
+        Layer { r, w, px }
+    }
     pub fn d(&self, v: i32) -> i32 {
         (v as f32 * self.s).round() as i32
     }
@@ -830,12 +842,12 @@ impl List {
         if cx.cv.visible(track) {
             cx.cv.fill(track, th.scroll_track);
             if let Some(t) = self.thumb() {
-                bar_thumb(cx, t, false, self.hover_bar);
+                bar_thumb(cx, t, false, self.hover_bar, 0);
             }
         }
         if let Some(t) = self.hthumb() {
             cx.cv.fill(Rect::new(self.rect.x, self.rect.b() - bar, self.rect.w, bar), th.scroll_track);
-            bar_thumb(cx, t, true, self.hover_bar);
+            bar_thumb(cx, t, true, self.hover_bar, 1);
         }
     }
 }
@@ -845,8 +857,15 @@ thread_local! {
     pub static FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-pub fn bar_thumb(cx: &mut Cx, t: Rect, horiz: bool, wide: bool) {
+pub fn bar_thumb(cx: &mut Cx, t: Rect, horiz: bool, wide: bool, id: u8) {
     let w = if wide { cx.d(6) } else { cx.d(2).max(2) };
+    // XAML's scroll bars take their time, 2 is the one on the settings page.
+    let wait = if id != 2 { 0.0 } else if wide { 400.0 } else { 500.0 };
+    let v = anim::width(anim::K::Bar(id), w as f32, wait, t);
+    if v != w as f32 {
+        let c = cx.th.scroll;
+        return if horiz { cx.cv.roundf(t.x as f32, t.y as f32 + (t.h as f32 - v) / 2.0, t.w as f32, v, v / 2.0, c) } else { cx.cv.roundf(t.x as f32 + (t.w as f32 - v) / 2.0, t.y as f32, v, t.h as f32, v / 2.0, c) };
+    }
     let r = if horiz { Rect::new(t.x, t.y + (t.h - w) / 2, t.w, w) } else { Rect::new(t.x + (t.w - w) / 2, t.y, w, t.h) };
     cx.cv.round(r, w as f32 / 2.0, cx.th.scroll);
 }

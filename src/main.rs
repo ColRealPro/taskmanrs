@@ -1,5 +1,6 @@
 #![cfg_attr(not(any(debug_assertions, test)), windows_subsystem = "windows")]
 #![allow(clippy::missing_safety_doc)]
+mod anim;
 mod app;
 mod dialog;
 mod engine;

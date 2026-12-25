@@ -65,12 +65,11 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
     a.watch();
     let modal = std::mem::take(&mut a.modal);
     let h = a.hwnd;
-    let anim = a.needs_tick() || a.text_focus();
+    // The timer keeps things moving inside menus and window drags, which run their own loops.
+    let ms = if crate::anim::busy() { 15 } else if a.needs_tick() || a.text_focus() { 40 } else { 0 };
     BUSY.set(false);
-    unsafe {
-        if anim {
-            SetTimer(Some(h), T_ANIM, 40, None);
-        }
+    if ms > 0 {
+        unsafe { SetTimer(Some(h), T_ANIM, ms, None) };
     }
     for m in modal {
         m(h);
@@ -255,8 +254,39 @@ pub fn run(mut st: Settings, o: Opts) {
         if o.exit_ms > 0 {
             SetTimer(Some(h), 9, o.exit_ms, None);
         }
+        follow_effects();
         let mut m = MSG::default();
-        while GetMessageW(&mut m, None, 0, 0).as_bool() {
+        let mut moved = None;
+        loop {
+            if crate::anim::busy() {
+                let c = moved.get_or_insert((std::time::Instant::now(), 0, 0));
+                c.1 += 1;
+                // One picture per screen refresh, for as long as something moves.
+                while PeekMessageW(&mut m, None, 0, 0, PM_REMOVE).as_bool() {
+                    if m.message == WM_QUIT {
+                        break;
+                    }
+                    let _ = TranslateMessage(&m);
+                    DispatchMessageW(&m);
+                }
+                if m.message == WM_QUIT {
+                    break;
+                }
+                let t = std::time::Instant::now();
+                with(|a| a.frame());
+                let _ = UpdateWindow(h);
+                c.2 += t.elapsed().as_micros();
+                if DwmFlush().is_err() {
+                    std::thread::sleep(std::time::Duration::from_millis(8));
+                }
+                continue;
+            }
+            if let Some((t, n, us)) = moved.take() {
+                crate::mark(&format!("{n} frames in {} ms, {} us each", t.elapsed().as_millis(), us / n));
+            }
+            if !GetMessageW(&mut m, None, 0, 0).as_bool() {
+                break;
+            }
             let _ = TranslateMessage(&m);
             DispatchMessageW(&m);
         }
@@ -267,6 +297,12 @@ pub fn run(mut st: Settings, o: Opts) {
     }
 }
 
+/// Nothing moves while "Animation effects" are off in Windows' settings.
+fn follow_effects() {
+    let mut on = BOOL(1);
+    let _ = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some(&mut on as *mut _ as _), Default::default()) };
+    crate::anim::enable(on.as_bool());
+}
 fn frame(h: HWND) -> i32 {
     unsafe {
         let d = GetDpiForWindow(h).max(96);
@@ -390,6 +426,7 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 with(|a| if !on { a.fly_close() });
             }
             WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOLORIZATIONCOLORCHANGED => {
+                follow_effects();
                 with(|a| a.reload_theme());
             }
             WM_SNAP => {
