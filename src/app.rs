@@ -10,7 +10,7 @@ use crate::perfpage::*;
 use crate::settings::*;
 use crate::sys::procs::*;
 use crate::sys::services::Ctl;
-use crate::sys::{actions, services, startup, users, util::*};
+use crate::sys::{actions, replace, services, startup, users, util::*};
 use crate::textbox::*;
 use crate::theme::*;
 use std::collections::HashSet;
@@ -29,7 +29,7 @@ pub enum Cmd {
     ColToggle(u16), Columns, HideCol(u16), FitCol(u16),
     Copy, ResMon, NetDetails, CpuGraph(u8), Kernel, Summary, View(Res), SideGraphs, GpuSingle(bool), EngineSel(u8, u8),
     OpenApp, ClearHistory, Enable, Disable, TaskScheduler,
-    Disconnect, SignOut, Connect, Message, ManageUsers,
+    Disconnect, SignOut, Connect, Message, ManageUsers, ReplaceTm,
     SvcStart, SvcStop, SvcRestart, OpenServices,
     Speed(u8), Refresh, Theme(u8), StartPage(u8), Reset, Feedback, Exit, Restore, CopyRow, Nav(Page), Admin,
 }
@@ -134,6 +134,7 @@ pub struct App {
     hist_state: u8,
     hist_gen: u32,
     caret: bool,
+    pub replaced: replace::State,
     svc_icon: u32,
     user_icon: u32,
     app_icon: Option<crate::sys::icons::Pix>,
@@ -172,7 +173,7 @@ impl App {
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
             overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_state: 0, hist_gen: 0, caret: false,
-            svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
+            replaced: replace::State::Off, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
             dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
         }
     }
@@ -329,6 +330,9 @@ impl App {
         if p == Page::Users {
             self.eng.refresh();
         }
+        if p == Page::Settings {
+            self.replaced = replace::state();
+        }
         if p == Page::Startup && !self.start_loaded {
             self.load_startup();
         }
@@ -458,6 +462,7 @@ impl App {
                     self.mouse_move(x.parse().unwrap_or(0), y.parse().unwrap_or(0));
                 }
                 "expand" => self.cmd(Cmd::ExpandAll),
+                "replaced" => self.replaced = replace::State::On,
                 "cards" => self.cards = [true; 4],
                 "eco" => self.eco(),
                 "columns" => self.columns(),
@@ -766,6 +771,7 @@ impl App {
                     (2, "\u{EC49}", "Real time update speed", "Choose how often to update the system resource usage report", vec![]),
                     (3, "\u{EE40}", "Window management", "Specify default Task Manager window behavior", vec![(0, "Always on top"), (1, "Minimize on use"), (2, "Hide when minimized")]),
                     (4, "\u{E71D}", "Other options", "Show full account name, show history for all processes, confirmation dialog settings", vec![(3, "Show full account name"), (4, "Show history for all processes"), (5, "Ask me before applying Efficiency mode")]),
+                    (8, "\u{E8AB}", "Replace Task Manager", if self.replaced == replace::State::On { "This app opens whenever Windows would open Task Manager" } else { "Open this app instead of the one that comes with Windows" }, vec![]),
                 ],
             ),
             ("Advanced", vec![(5, "\u{EEA0}", "Live kernel memory dump options", "Abort if insufficient memory, capture Hypervisor pages, include nonessential pages, capture user pages", vec![(6, "Abort if insufficient memory"), (7, "Capture Hypervisor pages"), (8, "Include nonessential pages"), (9, "Capture user pages")])]),
@@ -797,9 +803,9 @@ impl App {
                     0..=2 => {
                         self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16 + 150), r.y + self.d(18), self.d(150), self.d(32))), id: Id::Combo(id), on: true, tip: "" });
                     }
-                    6 | 7 => {
-                        let bw = self.d(if id == 6 { 90 } else { 130 });
-                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16) - bw, r.y + self.d(18), bw, self.d(32))), id: Id::Cmd(if id == 6 { Cmd::Reset } else { Cmd::Feedback }), on: true, tip: "" });
+                    6..=8 => {
+                        let bw = self.d(if id == 7 { 130 } else { 90 });
+                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16) - bw, r.y + self.d(18), bw, self.d(32))), id: Id::Cmd(card_cmd(id)), on: true, tip: "" });
                     }
                     _ => self.wid.push(Widget { r: clip(r), id: Id::Card(id), on: true, tip: "" }),
                 }
@@ -1144,11 +1150,17 @@ impl App {
                         cx.tx.draw(cx.cv, q.inset(cx.d(11), 0, cx.d(30), 0), v, font::X14, th.text, Al::L);
                         cx.tx.draw(cx.cv, Rect::new(q.r() - cx.d(28), q.y, cx.d(20), q.h), "\u{E70D}", font::I10, th.dim, Al::C);
                     }
-                    6 | 7 => {
-                        let bw = cx.d(if id == 6 { 90 } else { 130 });
+                    6..=8 => {
+                        let bw = cx.d(if id == 7 { 130 } else { 90 });
                         let q = Rect::new(r.r() - cx.d(16) - bw, r.y + cx.d(18), bw, cx.d(32));
-                        let i = Id::Cmd(if id == 6 { Cmd::Reset } else { Cmd::Feedback });
-                        dialog::button(cx, q, if id == 6 { "Reset" } else { "Give feedback" }, false, true, self.hot == i, self.down == i, false);
+                        let i = Id::Cmd(card_cmd(id));
+                        let label = match id {
+                            6 => "Reset",
+                            7 => "Give feedback",
+                            _ if self.replaced == replace::State::On => "Restore",
+                            _ => "Replace",
+                        };
+                        dialog::button(cx, q, label, false, true, self.hot == i, self.down == i, false);
                     }
                     _ => {
                         cx.tx.draw(cx.cv, Rect::new(r.r() - cx.d(44), r.y, cx.d(32), r.h), if open { "\u{E70E}" } else { "\u{E70D}" }, font::I12, th.text, Al::C);
@@ -2724,6 +2736,27 @@ impl App {
                     a.show_dialog(Dialog::info("Reset settings", &["Reset completed"]));
                 }));
             }
+            Cmd::ReplaceTm => {
+                let on = self.replaced != replace::State::On;
+                let go = move |a: &mut App| {
+                    a.eng.job(move || replace::set(on), |a, r| {
+                        a.replaced = replace::state();
+                        a.inv();
+                        match r {
+                            // The UAC prompt was declined.
+                            Ok(()) | Err(1223) => {}
+                            Err(e) => a.error("Replace Task Manager", e),
+                        }
+                    })
+                };
+                match &self.replaced {
+                    replace::State::Other(v) => {
+                        let msg = format!("Windows currently opens {v} instead of Task Manager. It will be restored if you turn this off again.");
+                        self.show_dialog(Dialog::new("Replace the current Task Manager replacement?", &[&msg], "Replace", "Cancel", move |a, _| go(a)));
+                    }
+                    _ => go(self),
+                }
+            }
             Cmd::Feedback => self.shell(None, "feedback-hub:", ""),
             Cmd::Exit => unsafe {
                 let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
@@ -2857,6 +2890,13 @@ impl App {
     }
     pub fn set_open_all(&mut self) {
         self.cmd(Cmd::ExpandAll);
+    }
+}
+fn card_cmd(id: u8) -> Cmd {
+    match id {
+        6 => Cmd::Reset,
+        7 => Cmd::Feedback,
+        _ => Cmd::ReplaceTm,
     }
 }
 type PCWSTR_ = windows::core::PCWSTR;

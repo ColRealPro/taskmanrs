@@ -149,3 +149,41 @@ fn lock_refuses_other_processes() {
     assert!(find(other.pid()).is_some());
     actions::kill(mine.pid()).unwrap();
 }
+/// Same code as the real thing, against a scratch key and folder.
+#[test]
+fn replace_and_restore() {
+    use replace::*;
+    use util::*;
+    use windows::Win32::System::Registry::*;
+    let id = format!("taskmanrs-selftest-{}", std::process::id());
+    let tmp = std::env::temp_dir().join(&id);
+    let p = Place { root: HKEY_CURRENT_USER, key: format!("Software\\{id}\\taskmgr.exe"), dir: tmp.to_string_lossy().into() };
+    let me = std::env::current_exe().unwrap().to_string_lossy().to_string();
+    let raw = || Key::open(p.root, &p.key).and_then(|k| k.str("Debugger"));
+
+    assert_eq!(p.state(), State::Off);
+    p.install(&me).unwrap();
+    assert_eq!((p.state(), raw()), (State::On, Some(format!("\"{}\"", p.exe()))));
+    assert_eq!(std::fs::read(p.exe()).unwrap(), std::fs::read(&me).unwrap());
+    // Updating in place, and from the installed copy itself.
+    p.install(&me).unwrap();
+    p.install(&p.exe()).unwrap();
+    p.remove().unwrap();
+    assert!(Key::open(p.root, &p.key).is_none() && !tmp.exists());
+
+    // Another tool's redirect survives a round trip.
+    let v: Vec<u8> = wide("other.exe").iter().flat_map(|c| c.to_le_bytes()).collect();
+    Key::create(p.root, &p.key).unwrap().set("Debugger", REG_SZ, &v).unwrap();
+    assert_eq!(p.state(), State::Other("other.exe".into()));
+    p.install(&me).unwrap();
+    assert_eq!(p.state(), State::On);
+    p.remove().unwrap();
+    assert_eq!(raw().as_deref(), Some("other.exe"));
+    // Removing when it is not ours changes nothing.
+    p.remove().unwrap();
+    assert_eq!(raw().as_deref(), Some("other.exe"));
+    let k = wide(&format!("Software\\{id}"));
+    unsafe {
+        let _ = RegDeleteTreeW(HKEY_CURRENT_USER, windows::core::PCWSTR(k.as_ptr()));
+    }
+}

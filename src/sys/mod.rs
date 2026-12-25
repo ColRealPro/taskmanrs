@@ -4,6 +4,7 @@ pub mod nt;
 pub mod packages;
 pub mod perf;
 pub mod procs;
+pub mod replace;
 pub mod services;
 pub mod startup;
 pub mod users;

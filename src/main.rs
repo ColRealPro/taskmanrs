@@ -50,10 +50,17 @@ fn main() {
         sys::util::lock_to(Vec::new());
         return shot::run(&args);
     }
+    // Standing in for taskmgr.exe, we get its command line; Settings uses this one.
+    let startup = args.iter().any(|a| a.eq_ignore_ascii_case("/startup")).then_some(3);
     let quiet = args.iter().any(|a| a == "--noactivate");
     // Test runs are always locked; --lock 12,34 names the processes they own.
     if quiet || args.iter().any(|a| a == "--lock") {
         sys::util::lock_to(val("--lock").unwrap_or_default().split(',').filter_map(|p| p.parse().ok()).collect());
+    }
+    for (flag, on) in [("--install", true), ("--uninstall", false)] {
+        if args.iter().any(|a| a == flag) {
+            std::process::exit(sys::replace::apply(on).err().unwrap_or(0) as i32);
+        }
     }
     unsafe {
         if let Ok(h) = FindWindowW(win::CLASS, None) {
@@ -75,5 +82,5 @@ fn main() {
             }
         }
     }
-    win::run(settings::Settings::load(), win::Opts { page: num("--page").map(|p| p as usize), quiet, exit_ms: num("--exit").unwrap_or(0) as u32 });
+    win::run(settings::Settings::load(), win::Opts { page: num("--page").map(|p| p as usize).or(startup), quiet, exit_ms: num("--exit").unwrap_or(0) as u32 });
 }

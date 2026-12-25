@@ -159,6 +159,32 @@ pub fn run_dialog(owner: HWND, icon: windows::Win32::UI::WindowsAndMessaging::HI
         f(owner, icon, PCWSTR::null(), w!("Create new task"), w!("Type the name of a program, folder, document, or Internet resource, and Windows will open it for you."), 0x40);
     }
 }
+/// Runs this program elevated for one job and returns its exit code as a result.
+pub fn run_admin(args: &str) -> Res {
+    if locked() {
+        return Err(5);
+    }
+    use windows::Win32::System::Com::*;
+    use windows::Win32::UI::Shell::*;
+    let (v, f, a) = (wide("runas"), wide(&std::env::current_exe().map_err(|_| 2u32)?.to_string_lossy()), wide(args));
+    let mut i = SHELLEXECUTEINFOW {
+        cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_NOCLOSEPROCESS | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: PCWSTR(v.as_ptr()),
+        lpFile: PCWSTR(f.as_ptr()),
+        lpParameters: PCWSTR(a.as_ptr()),
+        ..Default::default()
+    };
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        ShellExecuteExW(&mut i).map_err(code)?;
+        let h = Handle(i.hProcess);
+        WaitForSingleObject(h.0, INFINITE);
+        let mut c = 0;
+        GetExitCodeProcess(h.0, &mut c).map_err(code)?;
+        if c == 0 { Ok(()) } else { Err(c) }
+    }
+}
 /// Starts another copy elevated; the caller exits on success.
 pub fn relaunch_admin(args: &str) -> Res {
     shell(Some("runas"), &std::env::current_exe().map_err(|_| 2u32)?.to_string_lossy(), args)

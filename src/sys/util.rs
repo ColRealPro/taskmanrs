@@ -92,6 +92,11 @@ impl Key {
         let e = unsafe { RegSetValueExW(self.0, PCWSTR(n.as_ptr()), None, t, Some(b)) };
         if e == ERROR_SUCCESS { Ok(()) } else { Err(e) }
     }
+    pub fn unset(&self, name: &str) -> Result<(), WIN32_ERROR> {
+        let n = wide(name);
+        let e = unsafe { RegDeleteValueW(self.0, PCWSTR(n.as_ptr())) };
+        if e == ERROR_SUCCESS { Ok(()) } else { Err(e) }
+    }
     pub fn subkeys(&self) -> Vec<String> {
         let mut v = Vec::new();
         let mut b = [0u16; 256];
