@@ -1,4 +1,6 @@
 //! Notification-area CPU meter.
+use crate::app::Cmd;
+use crate::menu::MI;
 use crate::sys::icons;
 use crate::sys::perf::Perf;
 use crate::theme::Theme;
@@ -7,6 +9,10 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub const WM_TRAY: u32 = WM_APP + 10;
+/// "Restore" is left out while the window is on screen.
+pub fn menu(top: bool) -> Vec<MI> {
+    vec![MI::item("&Restore", Cmd::Restore, true), MI::item("&Close", Cmd::Exit, true), MI::Sep, MI::check("&Always on top", Cmd::OnTop, top)]
+}
 pub struct Tray {
     hwnd: HWND,
     level: i32,

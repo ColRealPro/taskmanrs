@@ -30,6 +30,7 @@ pub enum Cmd {
     Copy, ResMon, NetDetails, CpuGraph(u8), Kernel, Summary, View(Res), SideGraphs, GpuSingle(bool), EngineSel(u8, u8),
     OpenApp, ClearHistory, Enable, Disable, TaskScheduler,
     Disconnect, SignOut, Connect, Message, ManageUsers, ReplaceTm,
+    Front, MinWin, MaxWin, SwitchUser, StopChild,
     SvcStart, SvcStop, SvcRestart, OpenServices,
     Speed(u8), Refresh, Theme(u8), StartPage(u8), Reset, Feedback, Exit, Restore, CopyRow, Nav(Page), Admin,
 }
@@ -518,6 +519,22 @@ impl App {
                     }
                 }
                 "cmd" => self.cmd(match v { "reset" => Cmd::Reset, "message" => Cmd::Message, "connect" => Cmd::Connect, "disconnect" => Cmd::Disconnect, "signout" => Cmd::SignOut, "virt" => Cmd::Virt, "prio" => Cmd::Prio(0x20), _ => Cmd::None }),
+                "menu" => {
+                    // The menu of row or column n; on Performance, of the graph (0) or the sidebar (1)
+                    if self.page == Page::Performance {
+                        self.layout();
+                        self.render();
+                        let want = if n == 0 { PHit::Chart } else { PHit::Side(0) };
+                        self.mouse = self.perf.zones.iter().find(|z| z.1 == want).map_or((0, 0), |z| (z.0.x + 9, z.0.y + 9));
+                        self.perf_menu();
+                    } else {
+                        if let Some(l) = self.list_mut().filter(|l| (n as usize) < l.rows.len()) {
+                            l.select(n as usize, false, false);
+                        }
+                        self.popup(self.row_menu(), None);
+                    }
+                }
+                "header" => self.popup(self.header_menu(n as u16), None),
                 "inactive" => self.active = false,
                 "keys" => v.split(',').filter_map(|k| k.parse().ok()).for_each(|k| {
                     self.key(k, false, false, false);
@@ -656,6 +673,14 @@ impl App {
     }
     fn sel_svc(&self) -> Option<&services::Service> {
         self.snap.as_ref()?.services.get(self.sel_row()?.idx as usize).filter(|_| self.page == Page::Services)
+    }
+    fn sel_hist(&self) -> Option<&HistItem> {
+        self.hist.get(self.sel_row()?.idx as usize).filter(|_| self.page == Page::AppHistory)
+    }
+    /// (name, display name) of a service listed under its process
+    fn sel_child_svc(&self) -> Option<(String, String)> {
+        let r = self.sel_row().filter(|r| self.page == Page::Processes && r.kind == Kind::Child && r.sub >> 30 == 3)?;
+        self.model.groups.get(r.idx as usize)?.services.get((r.sub & 0x3fff_ffff) as usize).cloned()
     }
     fn sel_user(&self) -> Option<&users::Session> {
         let r = self.sel_row()?;
@@ -2134,6 +2159,9 @@ impl App {
     // ---- menus -----------------------------------------------------------------------------
     fn popup(&mut self, m: Vec<MI>, at: Option<(i32, i32)>) {
         let menu = Menu(m);
+        if self.hwnd.is_invalid() {
+            return println!("{}", menu.text());
+        }
         self.modal.push(Box::new(move |h| {
             if let Some(c) = menu.show(h, at) {
                 crate::win::with(|a| a.cmd(c));
@@ -2148,7 +2176,7 @@ impl App {
         }
         // A lone "View" flyout opens directly.
         if v.is_empty() && m.len() == 1 && matches!(m[0], MI::Sub(..)) {
-            if let MI::Sub(_, s) = m.remove(0) {
+            if let MI::Sub(_, s, _) = m.remove(0) {
                 m = s;
             }
         }
@@ -2191,8 +2219,9 @@ impl App {
     fn engine_menu(&mut self, k: usize) {
         let (Some(s), Res::Gpu(l)) = (&self.snap, self.perf.sel) else { return };
         let Some(g) = s.perf.gpus.iter().find(|g| g.luid == l) else { return };
-        let v = g.engines.iter().enumerate().map(|(i, e)| MI::check(&e.name, Cmd::EngineSel(k as u8, i as u8), self.perf.engines[k] == i)).collect();
-        self.popup(v, None);
+        let v = g.engines.iter().enumerate().map(|(i, e)| MI::item(&e.name, Cmd::EngineSel(k as u8, i as u8), true)).collect();
+        let at = self.perf.zones.iter().find(|z| z.1 == PHit::Engine(k)).map(|z| (z.0.x, z.0.b()));
+        self.popup(v, at);
     }
     pub fn context(&mut self, at: Option<(i32, i32)>) {
         if self.dlg.is_some() {
@@ -2227,187 +2256,225 @@ impl App {
             self.popup(m, pos);
         }
     }
-    fn units(&self) -> Vec<MI> {
+    fn units(&self, disk: &str) -> Vec<MI> {
         let s = &self.st;
-        let two = |p: u32, f: fn(bool) -> Cmd| vec![MI::check("Percents", f(true), p != 0), MI::check("Values", f(false), p == 0)];
-        vec![MI::sub("&Memory", two(s.mem_pct, Cmd::MemPct)), MI::sub("Dis&k", two(s.disk_pct, Cmd::DiskPct)), MI::sub("&Network", two(s.net_pct, Cmd::NetPct))]
+        let two = |p: u32, f: fn(bool) -> Cmd| vec![MI::radio("Percents", f(true), p != 0), MI::radio("Values", f(false), p == 0)];
+        vec![MI::sub("&Memory", two(s.mem_pct, Cmd::MemPct)), MI::sub(disk, two(s.disk_pct, Cmd::DiskPct)), MI::sub("&Network", two(s.net_pct, Cmd::NetPct))]
     }
     fn header_menu(&self, c: u16) -> Vec<MI> {
         let Some(l) = self.list() else { return vec![] };
-        if self.page == Page::Details {
-            return vec![MI::item("Hide column", Cmd::HideCol(c), c != 1), MI::item("Select columns", Cmd::Columns, true)];
+        match self.page {
+            Page::Details => return vec![MI::item("Hi&de column", Cmd::HideCol(c), c != 1), MI::item("&Select columns", Cmd::Columns, true)],
+            Page::Services => return vec![],
+            _ => {}
         }
-        let mut v: Vec<MI> = l.defs.iter().map(|d| MI::Item(d.title.replace('&', "&&"), Cmd::ColToggle(d.id), d.id != l.defs[0].id, l.cols.iter().any(|c| c.id == d.id && c.on))).collect();
+        // The name column cannot be hidden and is not listed.
+        let mut v: Vec<MI> = l.defs[1..].iter().map(|d| MI::check(&d.title.replace('&', "&&"), Cmd::ColToggle(d.id), l.cols.iter().any(|c| c.id == d.id && c.on))).collect();
         if matches!(self.page, Page::Processes | Page::Users) {
-            v.push(MI::Sep);
-            v.push(MI::sub("Resource &values", self.units()));
+            v.extend([MI::Sep, MI::sub("Resource &values", self.units("D&isk"))]);
         }
         v
     }
-    fn row_menu(&self) -> Vec<MI> {
-        let Some(row) = self.sel_row() else { return vec![] };
-        let t = self.target();
-        let has = t.is_some();
-        let kd = MI::sub(
+    fn live_dump_menu(&self) -> MI {
+        MI::sub(
             "Create &live kernel memory dump file",
-            vec![MI::item("&Full live kernel memory dump", Cmd::KDumpFull, self.elevated), MI::item("&Kernel stacks memory dump", Cmd::KDumpStacks, self.elevated), MI::Sep, MI::item("Change memory dump &settings", Cmd::DumpSettings, true)],
-        );
+            vec![MI::item("&Full live kernel memory dump", Cmd::KDumpFull, true), MI::item("&Kernel stacks memory dump", Cmd::KDumpStacks, true), MI::Sep, MI::item("Change memory dump &settings", Cmd::DumpSettings, true)],
+        )
+        .enable(actions::live_dumps())
+    }
+    /// Rows of the Processes and Users pages. `whole`: the row stands for a group of processes, not for one.
+    fn proc_menu(&self, p: &Proc, wins: usize, whole: bool, mut v: Vec<MI>) -> Vec<MI> {
+        let explorer = p.st.image.eq_ignore_ascii_case("explorer.exe");
+        // System and its like cannot be touched.
+        let sys = p.pseudo() || p.pid == 4 || p.st.image == "Secure System";
+        let one = !whole && !sys;
+        if p.pid != std::process::id() {
+            let uwp = !whole && actions::immersive(p.pid);
+            let users = self.page == Page::Users;
+            if whole || if uwp && !explorer { wins == 1 } else { users && wins > 0 } {
+                v.push(MI::item("Switch &to", Cmd::SwitchTo, !whole));
+            }
+        }
+        v.extend([
+            if explorer { MI::item("&Restart", Cmd::Restart, true) } else { MI::item("&End task", Cmd::EndTask, !sys) },
+            MI::sub("Resource &values", self.units("Dis&k")),
+            MI::item("Provide feed&back", Cmd::Feedback, actions::has_feedback()),
+            MI::Sep,
+            MI::check("Efficiency &mode", Cmd::Eco, p.eco).enable(one && !eco_denied(p)),
+        ]);
+        if p.pid != 4 {
+            if actions::has_debugger() {
+                v.push(MI::item("&Debug", Cmd::Debug, one));
+            }
+            v.push(MI::item("&Create memory dump file", Cmd::Dump, one));
+        } else if self.page == Page::Processes {
+            v.push(self.live_dump_menu());
+        }
+        let file = !whole && !p.pseudo();
+        v.extend([
+            MI::Sep,
+            MI::item("&Go to details", Cmd::GoDetails, !whole),
+            MI::item("&Open file location", Cmd::OpenLoc, file),
+            MI::item("&Search online", Cmd::Search, true),
+            MI::item("Propert&ies", Cmd::Props, file),
+        ]);
+        v
+    }
+    fn row_menu(&self) -> Vec<MI> {
+        let (Some(row), Some(s)) = (self.sel_row(), &self.snap) else { return vec![] };
+        let fold = match row.expand {
+            Some(false) => vec![MI::item("Ex&pand", Cmd::Expand, true)],
+            Some(true) => vec![MI::item("Colla&pse", Cmd::Collapse, true)],
+            None => vec![],
+        };
+        let sub = (row.sub & 0x3fff_ffff) as usize;
         match self.page {
+            Page::Processes if row.kind == Kind::Group => vec![],
             Page::Processes => {
-                let mut v = Vec::new();
-                match row.expand {
-                    Some(false) => v.push(MI::item("Ex&pand", Cmd::Expand, true)),
-                    Some(true) => v.push(MI::item("Colla&pse", Cmd::Collapse, true)),
-                    None => {}
+                let Some(g) = self.model.groups.get(row.idx as usize) else { return vec![] };
+                match row.sub >> 30 {
+                    0 => s.procs.get(g.main).map_or(vec![], |p| self.proc_menu(p, g.wins.len(), g.procs.len() > 1, fold)),
+                    1 => s.procs.get(sub).map_or(vec![], |p| self.proc_menu(p, g.wins.iter().filter(|w| w.pid == p.pid).count(), false, fold)),
+                    2 => {
+                        let mine = g.wins.get(sub).is_some_and(|w| w.pid == std::process::id());
+                        let mut v = vec![MI::item("Switch &to", Cmd::SwitchTo, true), MI::item("&Bring to front", Cmd::Front, true), MI::item("&Minimize", Cmd::MinWin, true), MI::item("Ma&ximize", Cmd::MaxWin, true)];
+                        if mine {
+                            v.clear();
+                        }
+                        v.push(MI::item("&End task", Cmd::EndTask, true));
+                        v
+                    }
+                    _ => vec![MI::item("&Stop", Cmd::StopChild, true), MI::item("Open Ser&vices", Cmd::OpenServices, true), MI::item("Search &online", Cmd::Search, true)],
                 }
-                let Some(t) = t else { return v };
-                if row.sub >> 30 == 3 {
-                    v.extend([MI::item("&Open Services", Cmd::OpenServices, true), MI::item("Search o&nline", Cmd::Search, true)]);
-                    return v;
-                }
-                if t.hwnd.is_some() {
-                    v.push(MI::item("Switch &to", Cmd::SwitchTo, true));
-                }
-                let exp = t.image.eq_ignore_ascii_case("explorer.exe") && !t.win_only;
-                v.push(if exp { MI::item("&Restart", Cmd::Restart, true) } else { MI::item("&End task", Cmd::EndTask, true) });
-                v.push(MI::sub("Resource &values", self.units()));
-                v.push(MI::item("Provide &feedback", Cmd::Feedback, true));
-                v.push(MI::Sep);
-                v.extend([
-                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.win_only && !t.no_eco && t.kind != 2),
-                    MI::item("&Debug", Cmd::Debug, actions::has_debugger()),
-                    MI::item("&Create memory dump file", Cmd::Dump, true),
-                ]);
-                if t.pid == 4 {
-                    v.push(kd);
-                }
-                v.extend([
-                    MI::Sep,
-                    MI::item("&Go to details", Cmd::GoDetails, true),
-                    MI::item("&Open file location", Cmd::OpenLoc, !t.path.is_empty()),
-                    MI::item("&Search online", Cmd::Search, true),
-                    MI::item("Propert&ies", Cmd::Props, !t.path.is_empty()),
-                ]);
-                v
             }
             Page::Details => {
-                let Some(t) = t else { return vec![] };
-                let one = t.pids.len() == 1;
-                let cur = actions::priority(t.pid);
-                let pr = [("&Realtime", 0x100), ("&High", 0x80), ("&Above normal", 0x8000), ("&Normal", 0x20), ("&Below normal", 0x4000), ("&Low", 0x40)].iter().map(|(n, c)| MI::check(n, Cmd::Prio(*c), cur == *c)).collect();
-                let virt = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt);
-                let mut v = vec![
-                    if t.image.eq_ignore_ascii_case("explorer.exe") { MI::item("&Restart", Cmd::Restart, true) } else { MI::item("&End task", Cmd::EndTask, true) },
-                    MI::item("End process &tree", Cmd::EndTree, true),
-                    MI::item("Provide feedback", Cmd::Feedback, true),
-                    MI::Sep,
-                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.no_eco),
-                    MI::sub("Set &priority", pr),
-                    MI::item("Set a&ffinity", Cmd::Affinity, one),
-                    MI::Sep,
-                    MI::item("&Analyze wait chain", Cmd::WaitChain, one),
-                    MI::item("&Debug", Cmd::Debug, one && actions::has_debugger()),
-                    MI::check("UAC &virtualization", Cmd::Virt, virt == Some(Virt::Enabled)).enable(one && matches!(virt, Some(Virt::Enabled | Virt::Disabled))),
-                    MI::item("&Create memory dump file", Cmd::Dump, one),
-                ];
-                if t.pid == 4 {
-                    v.push(kd);
+                let Some(p) = s.procs.get(row.idx as usize) else { return vec![] };
+                let ok = !p.pseudo() && p.pid != 4 && p.pid != 1;
+                let one = self.list().is_some_and(|l| l.sel.len() == 1);
+                let cur = if ok { actions::priority(p.pid) } else { 0 };
+                let pr = [("&Realtime", 0x100), ("&High", 0x80), ("&Above normal", 0x8000), ("&Normal", 0x20), ("&Below normal", 0x4000), ("&Low", 0x40)].iter().map(|(n, c)| MI::radio(n, Cmd::Prio(*c), cur == *c).enable(ok)).collect();
+                let virt = p.st.det.get().and_then(|d| d.virt).filter(|_| ok);
+                let mut v = vec![MI::item("&End task", Cmd::EndTask, ok), MI::item("End process &tree", Cmd::EndTree, ok)];
+                if p.st.image.eq_ignore_ascii_case("explorer.exe") {
+                    v.push(MI::item("&Restart", Cmd::Restart, true));
                 }
                 v.extend([
+                    MI::item("Provide feed&back", Cmd::Feedback, actions::has_feedback()),
                     MI::Sep,
-                    MI::item("&Open file location", Cmd::OpenLoc, !t.path.is_empty()),
-                    MI::item("Search o&nline", Cmd::Search, true),
-                    MI::item("P&roperties", Cmd::Props, !t.path.is_empty()),
-                    MI::item("Go to &service(s)", Cmd::GoServices, self.snap.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid == t.pid))),
+                    MI::check("Efficiency &mode", Cmd::Eco, p.eco).enable(ok && !eco_denied(p)),
+                    MI::sub("Set &priority", pr),
+                    MI::item("Set a&ffinity", Cmd::Affinity, ok && one),
+                    MI::Sep,
+                    MI::item("&Analyze wait chain", Cmd::WaitChain, ok && one && !p.suspended),
+                ]);
+                if actions::has_debugger() {
+                    v.push(MI::item("&Debug", Cmd::Debug, ok));
+                }
+                v.push(MI::check("UAC &virtualization", Cmd::Virt, virt == Some(Virt::Enabled)).enable(matches!(virt, Some(Virt::Enabled | Virt::Disabled))));
+                v.push(if p.pid == 4 { self.live_dump_menu() } else { MI::item("&Create memory dump file", Cmd::Dump, ok) });
+                v.extend([
+                    MI::Sep,
+                    MI::item("&Open file location", Cmd::OpenLoc, ok || p.pid == 4),
+                    MI::item("Search o&nline", Cmd::Search, one),
+                    MI::item("P&roperties", Cmd::Props, ok || p.pid == 4),
+                    MI::item("Go to &service(s)", Cmd::GoServices, ok),
                 ]);
                 v
             }
             Page::Startup => {
                 let Some(i) = self.sel_start() else { return vec![] };
+                // Entries for all users need an administrator.
+                let can = self.elevated || !matches!(i.src, startup::Source::Approved(true, ..));
                 vec![
-                    if i.enabled { MI::item("Dis&able", Cmd::Disable, true) } else { MI::item("E&nable", Cmd::Enable, true) },
+                    if i.enabled { MI::item("&Disable", Cmd::Disable, can) } else { MI::item("&Enable", Cmd::Enable, can) },
                     MI::Sep,
-                    MI::item("&Open file location", Cmd::OpenLoc, !i.path.is_empty()),
+                    MI::item("&Open file location", Cmd::OpenLoc, true),
                     MI::item("&Search online", Cmd::Search, true),
-                    MI::item("Propert&ies", Cmd::Props, !i.path.is_empty()),
+                    MI::item("Propert&ies", Cmd::Props, true),
                 ]
             }
             Page::Users => {
-                let mut v = Vec::new();
-                match row.expand {
-                    Some(false) => v.push(MI::item("Ex&pand", Cmd::Expand, true)),
-                    Some(true) => v.push(MI::item("Colla&pse", Cmd::Collapse, true)),
-                    None => {}
-                }
-                if let Some(u) = self.sel_user() {
-                    let me = u.id == users::current();
-                    v.extend([MI::item("&Switch user", Cmd::Connect, !me), MI::item("Si&gn out", Cmd::SignOut, true), MI::item("Dis&connect", Cmd::Disconnect, true), MI::Sep, MI::item("Send &message", Cmd::Message, true), MI::item("Manage user &accounts", Cmd::ManageUsers, true)]);
-                } else if has {
-                    v.extend([MI::item("&End task", Cmd::EndTask, true), MI::Sep, MI::item("&Go to details", Cmd::GoDetails, true), MI::item("&Open file location", Cmd::OpenLoc, true), MI::item("&Search online", Cmd::Search, true), MI::item("Propert&ies", Cmd::Props, true)]);
-                }
+                let Some(u) = self.sel_user() else {
+                    return self.model.groups.get(sub).and_then(|g| Some(self.proc_menu(s.procs.get(g.main)?, g.wins.len(), g.procs.len() > 1, fold))).unwrap_or_default();
+                };
+                let me = u.id == users::current();
+                let all = !me && self.elevated;
+                let mut v = fold;
+                let mut add = |show: bool, l: &str, c: Cmd| {
+                    if show {
+                        v.push(MI::item(l, c, true));
+                    }
+                };
+                add(!me, "&Connect", Cmd::Connect);
+                add(me || all && u.active, "&Disconnect", Cmd::Disconnect);
+                add(all, "S&ign off", Cmd::SignOut);
+                add(all, "&Send message", Cmd::Message);
+                add(!me && !u.active && unsafe { GetSystemMetrics(SM_REMOTESESSION) } == 0, "S&witch user account", Cmd::SwitchUser);
+                v.extend([MI::Sep, MI::item("&Manage user accounts", Cmd::ManageUsers, true)]);
                 v
             }
             Page::Services => {
                 let Some(x) = self.sel_svc() else { return vec![] };
-                let stop = x.state == 4 && x.accepts & 1 != 0;
+                // Starting and continuing count as running; every way of not running can be started.
+                let up = matches!(x.state, 2 | 4 | 5);
                 vec![
-                    MI::item("&Start", Cmd::SvcStart, x.state == 1),
-                    MI::item("S&top", Cmd::SvcStop, stop),
-                    MI::item("&Restart", Cmd::SvcRestart, stop),
+                    MI::item("&Start", Cmd::SvcStart, !up),
+                    MI::item("S&top", Cmd::SvcStop, up),
+                    MI::item("&Restart", Cmd::SvcRestart, up),
                     MI::Sep,
-                    MI::item("&Open Services", Cmd::OpenServices, true),
-                    MI::item("Search o&nline", Cmd::Search, true),
-                    MI::item("Go to &details", Cmd::GoDetails, x.pid != 0),
+                    MI::item("Open Ser&vices", Cmd::OpenServices, true),
+                    MI::item("Search &online", Cmd::Search, true),
+                    MI::item("Go to &details", Cmd::GoDetails, up),
                 ]
             }
-            Page::AppHistory => vec![MI::item("&Open app", Cmd::OpenApp, true)],
+            Page::AppHistory => match self.sel_hist() {
+                Some(h) if !h.launch().is_empty() => vec![MI::item("Switch &to", Cmd::OpenApp, true), MI::item("&Search online", Cmd::Search, true), MI::item("&Properties", Cmd::Props, true)],
+                _ => vec![],
+            },
             _ => vec![],
         }
     }
     fn perf_menu(&mut self) {
         let Some(s) = &self.snap else { return };
-        let sel = self.perf.sel;
-        let st = &self.st;
-        let mut v = Vec::new();
-        let sidebar = matches!(self.perf.hit(self.mouse.0, self.mouse.1), PHit::Side(_) | PHit::SideBg);
-        if sidebar {
-            v.push(MI::check("Summary vie&w", Cmd::Summary, self.perf.summary == 2));
-            v.push(MI::check("Hide &graphs", Cmd::SideGraphs, st.side_graphs == 0));
-        } else {
-            match sel {
-                Res::Cpu => {
-                    let g = |i: u8, t: &str| MI::check(t, Cmd::CpuGraph(i), st.cpu_graph == i as u32);
-                    v.push(MI::sub("C&hange graph to", vec![g(0, "&Overall utilization"), g(1, "&Logical processors"), g(2, "&NUMA nodes").enable(s.perf.cpu.nodes.len() > 1)]));
-                    v.push(MI::check("Show &kernel times", Cmd::Kernel, st.kernel != 0));
-                    v.push(MI::Sep);
-                }
-                Res::Gpu(_) => {
-                    v.push(MI::sub("C&hange graph to", vec![MI::check("&Single engine", Cmd::GpuSingle(true), st.gpu_single != 0), MI::check("Multiple &engines", Cmd::GpuSingle(false), st.gpu_single == 0)]));
-                    v.push(MI::Sep);
-                }
-                _ => {}
-            }
-            v.push(MI::check("Graph summary vie&w", Cmd::Summary, self.perf.summary == 1));
+        let (sel, st, p) = (self.perf.sel, &self.st, &s.perf);
+        let (mx, my) = self.mouse;
+        let copy = [MI::Sep, MI::item("&Copy \tCtrl+C", Cmd::Copy, true)];
+        if matches!(self.perf.hit(mx, my), PHit::Side(_) | PHit::SideBg) {
+            let mut v = vec![MI::check("Summary vie&w", Cmd::Summary, self.perf.summary == 2), MI::item(if st.side_graphs == 0 { "&Show graphs" } else { "&Hide graphs" }, Cmd::SideGraphs, true)];
+            v.extend(copy);
+            return self.popup(v, None);
         }
-        let mut w = vec![MI::check("C&PU", Cmd::View(Res::Cpu), sel == Res::Cpu), MI::check("&Memory", Cmd::View(Res::Mem), sel == Res::Mem)];
-        let many = |t: &str, r: Vec<(String, Res)>| -> Option<MI> {
-            match r.len() {
-                0 => None,
-                1 => Some(MI::check(t, Cmd::View(r[0].1), sel == r[0].1)),
-                _ => Some(MI::sub(t, r.into_iter().map(|(n, r)| MI::check(&n, Cmd::View(r), sel == r)).collect())),
+        let mut v = Vec::new();
+        match sel {
+            Res::Cpu => {
+                let g = |i: u8, t: &str| MI::radio(t, Cmd::CpuGraph(i), st.cpu_graph == i as u32);
+                v.push(MI::sub("C&hange graph to", vec![g(0, "&Overall utilization"), g(1, "&Logical processors").enable(p.cpu.per.len() > 1), g(2, "&NUMA nodes").enable(p.cpu.nodes.len() > 1)]));
+                if self.perf.zones.iter().any(|z| z.1 == PHit::Chart && z.0.has(mx, my)) {
+                    v.push(MI::check("Show &kernel times", Cmd::Kernel, st.kernel != 0));
+                }
             }
-        };
-        let p = &s.perf;
-        w.extend(many("&Disk", p.disks.iter().map(|d| (d.title(), Res::Disk(d.index))).collect()));
-        w.extend(many("&Network", p.nets.iter().map(|n| (n.alias.clone(), Res::Net(n.luid))).collect()));
-        w.extend(many("&GPU", p.gpus.iter().filter(|g| !g.npu).map(|g| (format!("GPU {}", g.index), Res::Gpu(g.luid))).collect()));
-        w.extend(many("NP&U", p.gpus.iter().filter(|g| g.npu).map(|g| (format!("NPU {}", g.index), Res::Gpu(g.luid))).collect()));
+            Res::Gpu(_) => v.push(MI::sub("C&hange graph to", vec![MI::radio("&Single engine", Cmd::GpuSingle(true), st.gpu_single != 0), MI::radio("Multiple &engines", Cmd::GpuSingle(false), st.gpu_single == 0)])),
+            _ => {}
+        }
+        v.extend([MI::Sep, MI::check("Graph summary vie&w", Cmd::Summary, self.perf.summary == 1)]);
+        let npu = |l| p.gpus.iter().any(|g| g.luid == l && g.npu);
+        // One entry per kind, which leads to the first of them.
+        let one = |t: &str, r: Option<Res>, on: bool| MI::radio(t, r.map_or(Cmd::None, Cmd::View), on).enable(r.is_some());
+        let mut w = vec![
+            one("C&PU", Some(Res::Cpu), sel == Res::Cpu),
+            one("&Memory", Some(Res::Mem), sel == Res::Mem),
+            one("&Disk", p.disks.first().map(|d| Res::Disk(d.index)), matches!(sel, Res::Disk(_))),
+            one("&Network", p.nets.first().map(|n| Res::Net(n.luid)), matches!(sel, Res::Net(_))),
+            one("&GPU", p.gpus.iter().find(|g| !g.npu).map(|g| Res::Gpu(g.luid)), matches!(sel, Res::Gpu(l) if !npu(l))),
+        ];
+        if let Some(g) = p.gpus.iter().find(|g| g.npu) {
+            w.push(one("NP&U", Some(Res::Gpu(g.luid)), matches!(sel, Res::Gpu(l) if npu(l))));
+        }
         v.push(MI::sub("&View", w));
         if matches!(sel, Res::Net(_)) {
             v.push(MI::item("View network &details", Cmd::NetDetails, true));
         }
-        v.push(MI::Sep);
-        v.push(MI::item("&Copy\tCtrl+C", Cmd::Copy, true));
+        v.extend(copy);
         self.popup(v, None);
     }
 
@@ -2701,7 +2768,11 @@ impl App {
         }
     }
     fn svc(&mut self, c: Ctl) {
-        let Some(n) = self.sel_svc().map(|x| x.name.clone()) else { return };
+        if let Some(n) = self.sel_svc().map(|x| x.name.clone()) {
+            self.ctl(n, c);
+        }
+    }
+    fn ctl(&mut self, n: String, c: Ctl) {
         self.eng.job(move || services::control(&n, c), move |a, r| {
             a.eng.refresh();
             if let Err(e) = r {
@@ -2756,17 +2827,34 @@ impl App {
                 );
             }
             Cmd::Eco => self.eco(),
-            Cmd::SwitchTo => {
-                if let Some(h) = self.target().and_then(|t| t.hwnd) {
-                    unsafe {
-                        let h = HWND(h as _);
-                        if IsIconic(h).as_bool() {
-                            let _ = ShowWindowAsync(h, SW_RESTORE);
+            Cmd::SwitchTo | Cmd::Front | Cmd::MinWin | Cmd::MaxWin => {
+                let Some(h) = self.target().and_then(|t| t.hwnd) else { return };
+                unsafe {
+                    let h = HWND(h as _);
+                    if c == Cmd::MinWin {
+                        let _ = ShowWindowAsync(h, SW_MINIMIZE);
+                        return;
+                    }
+                    if IsIconic(h).as_bool() {
+                        let _ = ShowWindowAsync(h, SW_RESTORE);
+                    }
+                    if c == Cmd::SwitchTo {
+                        let h = GetLastActivePopup(h);
+                        // Disabled: something modal elsewhere is in charge of it.
+                        if !IsWindow(Some(h)).as_bool() || GetWindowLongW(h, GWL_STYLE) as u32 & WS_DISABLED.0 != 0 {
+                            let _ = windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_OK);
+                            return;
                         }
-                        let _ = SetForegroundWindow(h);
                         if self.st.min_on_use != 0 {
                             let _ = ShowWindowAsync(self.hwnd, SW_MINIMIZE);
                         }
+                        SwitchToThisWindow(h, true);
+                        return;
+                    }
+                    let _ = SetWindowPos(h, None, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_ASYNCWINDOWPOS);
+                    let _ = SetForegroundWindow(h);
+                    if c == Cmd::MaxWin {
+                        let _ = ShowWindowAsync(h, SW_MAXIMIZE);
                     }
                 }
             }
@@ -2812,7 +2900,12 @@ impl App {
                 }
             }
             Cmd::Search => {
-                if let Some(t) = self.target() {
+                let q = self.sel_child_svc().map(|x| format!("{} {}", x.0, x.1)).or_else(|| self.sel_hist().map(|h| h.name.clone()));
+                if let Some(q) = q {
+                    self.modal.push(Box::new(move |_| {
+                        let _ = actions::search_online(&q);
+                    }));
+                } else if let Some(t) = self.target() {
                     let q = if self.page == Page::Services { format!("{} {}", t.name, t.image) } else { format!("{} {}", t.image, t.name.trim_end_matches(|c: char| c == ')' || c.is_ascii_digit()).trim_end_matches(" (")) };
                     self.modal.push(Box::new(move |_| {
                         let _ = actions::search_online(&q);
@@ -2820,7 +2913,9 @@ impl App {
                 }
             }
             Cmd::Props => {
-                if let Some(t) = self.target() {
+                if let Some(l) = self.sel_hist().map(|h| h.launch()) {
+                    self.shell(Some("properties"), &l, "");
+                } else if let Some(t) = self.target() {
                     self.shell(Some("properties"), &t.path, "");
                 }
             }
@@ -2982,6 +3077,11 @@ impl App {
             }
             Cmd::Connect => {
                 let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                // A password is asked for only when it turns out to be needed.
+                match users::connect(id, "") {
+                    Err(1326) => {}
+                    r => return r.unwrap_or_else(|e| self.error("Connect", e)),
+                }
                 let mut d = Dialog::new("Switch user", "", "OK", "Cancel", move |a, d| {
                     if let Err(e) = users::connect(id, &d.inputs[0].1.str()) {
                         a.error("Switch user", e);
@@ -3003,6 +3103,16 @@ impl App {
                 });
                 d.inputs = vec![("Message title:".into(), title), ("Message:".into(), TextBox::default())];
                 self.show_dialog(d);
+            }
+            Cmd::SwitchUser => {
+                let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                if let Err(e) = users::switch_to(id) {
+                    self.error("Switch user account", e);
+                }
+            }
+            Cmd::StopChild => {
+                let Some((n, _)) = self.sel_child_svc() else { return };
+                self.ctl(n, Ctl::Stop);
             }
             Cmd::ManageUsers => self.shell(None, "ms-settings:otherusers", ""),
             Cmd::SvcStart => self.svc(Ctl::Start),

@@ -524,18 +524,25 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                     return LRESULT(0);
                 }
             }
+            WM_MEASUREITEM => {
+                crate::menu::measure(h, &mut *(lp.0 as *mut MEASUREITEMSTRUCT));
+                return LRESULT(1);
+            }
+            WM_DRAWITEM => {
+                crate::menu::draw(h, &*(lp.0 as *const DRAWITEMSTRUCT));
+                return LRESULT(1);
+            }
+            WM_MENUCHAR => return crate::menu::letter(wp.0 as u16, HMENU(lp.0 as _)),
             WM_TRAY => {
                 match lp.0 as u32 {
                     WM_LBUTTONDBLCLK => restore(h),
                     WM_RBUTTONUP => {
                         let _ = SetForegroundWindow(h);
                         let top = with(|a| a.st.on_top != 0).unwrap_or(false);
-                        let v = vec![
-                            crate::menu::MI::item("&Restore", Cmd::Restore, true),
-                            crate::menu::MI::check("&Always on top", Cmd::OnTop, top),
-                            crate::menu::MI::Sep,
-                            crate::menu::MI::item("&Close", Cmd::Exit, true),
-                        ];
+                        let mut v = crate::tray::menu(top);
+                        if IsWindowVisible(h).as_bool() {
+                            v.remove(0);
+                        }
                         match crate::menu::Menu(v).show(h, None) {
                             Some(Cmd::Restore) => restore(h),
                             Some(c) => {

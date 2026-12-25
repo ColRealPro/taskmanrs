@@ -378,6 +378,26 @@ pub fn has_debugger() -> bool {
     Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug").and_then(|k| k.str("Debugger")).is_some_and(|s| !s.trim().is_empty())
 }
 
+/// Live kernel dumps can be turned off by policy.
+pub fn live_dumps() -> bool {
+    use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
+    Key::open(HKEY_LOCAL_MACHINE, "SYSTEM\\CurrentControlSet\\Control\\CrashControl\\FullLiveKernelReports").and_then(|k| k.u32("FullLiveReportsMax")) != Some(0)
+}
+pub fn has_feedback() -> bool {
+    use windows::Win32::Storage::Packaging::Appx::GetPackagesByPackageFamily;
+    let (mut n, mut l) = (0, 0);
+    let _ = unsafe { GetPackagesByPackageFamily(w!("Microsoft.WindowsFeedbackHub_8wekyb3d8bbwe"), &mut n, None, &mut l, None) };
+    n > 0
+}
+#[link(name = "user32")]
+extern "system" {
+    fn IsImmersiveProcess(p: HANDLE) -> windows::core::BOOL;
+}
+/// A UWP app, as opposed to one with ordinary windows.
+pub fn immersive(pid: u32) -> bool {
+    open(pid, PROCESS_QUERY_LIMITED_INFORMATION).is_ok_and(|h| unsafe { IsImmersiveProcess(h.0).as_bool() })
+}
+
 pub struct WaitNode {
     pub tid: u32,
     pub pid: u32,

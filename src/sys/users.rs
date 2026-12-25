@@ -83,6 +83,19 @@ pub fn connect(id: u32, password: &str) -> Result<(), u32> {
     let w = wide(password);
     unsafe { WTSConnectSessionW(id, u32::MAX, windows::core::PCWSTR(w.as_ptr()), false).map_err(code) }
 }
+/// Fast user switching: the lock screen of that session comes up.
+pub fn switch_to(id: u32) -> Result<(), u32> {
+    use windows::Win32::System::LibraryLoader::*;
+    if crate::sys::util::locked() {
+        return Err(5);
+    }
+    unsafe {
+        let m = LoadLibraryW(windows::core::w!("winsta.dll")).map_err(code)?;
+        let p = GetProcAddress(m, windows::core::s!("WinStationConnectAndLockDesktop")).ok_or(127u32)?;
+        let f: unsafe extern "system" fn(isize, u32) -> u8 = std::mem::transmute(p);
+        if f(0, id) != 0 { Ok(()) } else { Err(code(windows::core::Error::from_thread())) }
+    }
+}
 pub fn message(id: u32, title: &str, body: &str) -> Result<(), u32> {
     if crate::sys::util::locked() {
         return Err(5);

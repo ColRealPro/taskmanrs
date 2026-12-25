@@ -341,3 +341,40 @@ fn performance_values() {
     let m = &p.mem;
     assert!(m.used == m.total - m.avail && m.commit < m.commit_limit && m.total <= m.installed.max(m.total));
 }
+/// MENU_BMP=<dir> also keeps the pictures.
+#[test]
+fn menus_draw_in_both_themes() {
+    use crate::app::Cmd;
+    use crate::menu::{Menu, MI};
+    let m = Menu(vec![
+        MI::Sep,
+        MI::item("Ex&pand", Cmd::Expand, true),
+        MI::item("Switch &to", Cmd::SwitchTo, false),
+        MI::item("&End task", Cmd::EndTask, true),
+        MI::sub("Resource &values", vec![MI::radio("Percents", Cmd::MemPct(true), true)]),
+        MI::Sep,
+        MI::Sep,
+        MI::check("Efficiency &mode", Cmd::Eco, true),
+        MI::radio("&Normal", Cmd::Prio(0x20), true),
+        MI::check("UAC &virtualization", Cmd::Virt, true).enable(false),
+        MI::item("&Copy \tCtrl+C", Cmd::Copy, true),
+        MI::Sep,
+    ]);
+    for dark in [false, true] {
+        let (w, h, px) = m.picture(2, dark);
+        assert_eq!(px.len(), (w * h) as usize);
+        let back = px[0] & 0xFF_FFFF;
+        assert_eq!(back & 255 < 128, dark, "{back:06x}");
+        // Expand, hot End task and its neighbours all leave ink; the doubled and outer separators are gone.
+        let rows: Vec<bool> = px.chunks(w as usize).map(|r| r.iter().any(|p| p & 0xFF_FFFF != back)).collect();
+        assert!(rows.iter().filter(|r| **r).count() > 60);
+        if let Ok(d) = std::env::var("MENU_BMP") {
+            let mut b = b"BM".to_vec();
+            for v in [54 + px.len() as u32 * 4, 0, 54, 40, w as u32, -h as u32, 32 << 16 | 1, 0, 0, 0, 0, 0, 0] {
+                b.extend(v.to_le_bytes());
+            }
+            b.extend(px.iter().flat_map(|p| p.to_le_bytes()));
+            std::fs::write(format!("{d}/menu_{}.bmp", if dark { "dark" } else { "light" }), b).unwrap();
+        }
+    }
+}
