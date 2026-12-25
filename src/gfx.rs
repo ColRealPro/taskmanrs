@@ -805,7 +805,7 @@ impl Text {
                 }
                 end = i + ch.len_utf8();
             }
-            let t = format!("{}{}", s[..end].trim_end(), dots);
+            let t = format!("{}{}", if font.ct { &s[..end] } else { s[..end].trim_end() }, dots);
             cv.with_clip(r, |cv| self.run(cv, r.x as f32, base, &t, font, c));
         }
     }

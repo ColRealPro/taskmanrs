@@ -55,6 +55,11 @@ pub struct Theme {
     pub leaf: Color,
     pub chev: Color,
     pub critical: Color,
+    /// Performance sidebar: lit row, graph background, "hide graphs" icons
+    /// (CPU, memory, disk, network, GPU, disconnected).
+    pub side_sel: Color,
+    pub side_chart: Color,
+    pub dots: [Color; 6],
 }
 
 const PERSONAL: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize";
@@ -128,6 +133,9 @@ impl Theme {
                 leaf: c(0x6ccb5f),
                 chev: c(0xd9d9d9),
                 critical: c(0xff99a4),
+                side_sel: w(0.06),
+                side_chart: c(0x292929),
+                dots: [c(0x31b0cd), c(0x768df1), c(0x218b8b), c(0xef8ccb), c(0xa083c9), w(0.25)],
             }
         } else {
             let bg = c(0xffffff);
@@ -172,6 +180,9 @@ impl Theme {
                 leaf: c(0x0f7b0f),
                 chev: c(0x444444),
                 critical: c(0xc42b1c),
+                side_sel: k(0.0353),
+                side_chart: bg,
+                dots: [c(0x0078d4), c(0x4f6bed), c(0x0e7878), c(0xe43ba6), c(0x8764b8), k(0.25)],
             }
         }
     }

@@ -466,6 +466,7 @@ impl App {
                     self.layout();
                     self.mouse_move(x.parse().unwrap_or(0), y.parse().unwrap_or(0));
                 }
+                "key" => _ = self.key(n as u16, false, false, false),
                 "expand" => self.cmd(Cmd::ExpandAll),
                 "replaced" => self.replaced = replace::State::On,
                 "replacing" => self.replacing = true,
@@ -1337,7 +1338,7 @@ impl App {
             }
             Drag::Splitter => {
                 let b = self.body();
-                self.perf.side_w = (((x - b.x) as f32 / s) as i32).clamp(100, ((b.w as f32 / s) as i32 - 300).max(120));
+                self.perf.side_w = (((x - b.x) as f32 / s) as i32 + 4).clamp(41, ((b.w as f32 / s) as i32 - 40).max(41));
                 self.inv_rect(b);
             }
             Drag::PerfBar(y0) => {
@@ -1834,6 +1835,10 @@ impl App {
                     if let Some(s) = &self.snap {
                         self.perf.step(&s.perf, if vk == 0x28 { 1 } else { -1 });
                     }
+                    self.inv_rect(self.body());
+                }
+                13 | 32 => {
+                    self.perf.enter();
                     self.inv_rect(self.body());
                 }
                 0x43 if ctrl => self.cmd(Cmd::Copy),

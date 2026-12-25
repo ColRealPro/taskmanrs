@@ -1,7 +1,7 @@
 //! The Performance page, laid out after the `*_chart`, `static_*` and
 //! `dynamic_*` element trees in Task Manager's DirectUI markup.
 use crate::gfx::*;
-use crate::list::{bar_thumb, Cx};
+use crate::list::{bar_thumb, Cx, FOCUS};
 use crate::settings::Settings;
 use crate::sys::perf::*;
 use crate::sys::util::*;
@@ -42,6 +42,11 @@ pub struct PerfUi {
     content_h: i32,
     /// Scale of each rate chart drawn so far, and the update it was chosen at.
     level: Vec<(Res, usize, u32)>,
+    /// Row with the keyboard focus, which Enter selects.
+    focus: Option<Res>,
+    /// "Hide graphs" as last painted, and the scale
+    dots: bool,
+    scale: f32,
 }
 struct Info {
     title: String,
@@ -382,6 +387,172 @@ pub fn pick(t: &[Scale], m: f32) -> &Scale {
     t.iter().find(|v| m <= v.0).unwrap_or(&t[t.len() - 1])
 }
 
+type P2 = (f32, f32);
+/// Coverage the way GDI+ antialiases: 8x4 samples per pixel, one bit each.
+struct Ras {
+    w: i32,
+    h: i32,
+    m: Vec<u32>,
+}
+impl Ras {
+    fn new(w: i32, h: i32) -> Ras {
+        Ras { w, h, m: vec![0; (w * h) as usize] }
+    }
+    fn poly(&mut self, p: &[P2]) {
+        const E: f32 = 1e-4;
+        let (lo, hi) = p.iter().fold((f32::MAX, f32::MIN), |a, q| (a.0.min(q.1), a.1.max(q.1)));
+        let mut xs = Vec::new();
+        for y in ((lo * 4.0 - E).ceil() as i32).max(-2)..((hi * 4.0 - E).ceil() as i32).min(self.h * 4 - 2) {
+            let f = y as f32;
+            xs.clear();
+            for (i, &(x0, y0)) in p.iter().enumerate() {
+                let (x1, y1) = p[(i + 1) % p.len()];
+                if (y0 * 4.0 <= f + E) != (y1 * 4.0 <= f + E) {
+                    xs.push((x0 + (x1 - x0) * (f / 4.0 - y0) / (y1 - y0)) * 8.0);
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            for s in xs.chunks_exact(2) {
+                for x in ((s[0] - E).ceil() as i32).max(-4)..((s[1] - E).ceil() as i32).min(self.w * 8 - 4) {
+                    self.m[((y + 2) / 4 * self.w + (x + 4) / 8) as usize] |= 1 << ((y + 2) % 4 * 8 + (x + 4) % 8);
+                }
+            }
+        }
+    }
+    /// One segment of a solid hairline: a diamond swept from a to b.
+    fn line(&mut self, a: P2, b: P2) {
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        if dy.abs() >= dx.abs() {
+            let s = 0.5f32.copysign(dy);
+            self.poly(&[(a.0 - 0.5, a.1), (a.0, a.1 - s), (a.0 + 0.5, a.1), (b.0 + 0.5, b.1), (b.0, b.1 + s), (b.0 - 0.5, b.1)]);
+        } else {
+            let s = 0.5f32.copysign(dx);
+            self.poly(&[(a.0, a.1 - 0.5), (a.0 - s, a.1), (a.0, a.1 + 0.5), (b.0, b.1 + 0.5), (b.0 + s, b.1), (b.0, b.1 - 0.5)]);
+        }
+    }
+    /// A dotted hairline, one unit on and one off along the path, with mitred bends.
+    fn dots(&mut self, p: &[P2]) {
+        let (mut on, mut left) = (true, 1.0);
+        let mut last: Option<P2> = None;
+        for s in p.windows(2) {
+            let (a, b) = (s[0], s[1]);
+            let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+            let l = dx.hypot(dy);
+            if l == 0.0 {
+                continue;
+            }
+            let (ux, uy) = (dx / l, dy / l);
+            let mut t = 0.0;
+            while t < l {
+                let e = l.min(t + left);
+                if on {
+                    if let Some(v) = last.filter(|_| t == 0.0) {
+                        self.miter(a, v, (ux, uy));
+                    }
+                    let (nx, ny) = (-uy / 2.0, ux / 2.0);
+                    let at = |k: f32, s: f32| (a.0 + ux * k + nx * s, a.1 + uy * k + ny * s);
+                    self.poly(&[at(t, 1.0), at(e, 1.0), at(e, -1.0), at(t, -1.0)]);
+                }
+                left -= e - t;
+                last = None;
+                if left < 1e-5 {
+                    (on, left) = (!on, 1.0);
+                } else if on {
+                    last = Some((ux, uy));
+                }
+                t = e;
+            }
+        }
+    }
+    /// The outer wedge where direction u turns into v at b, cut at ten half widths.
+    fn miter(&mut self, b: P2, u: P2, v: P2) {
+        let cr = u.0 * v.1 - u.1 * v.0;
+        let k = 1.0 + u.0 * v.0 + u.1 * v.1;
+        if cr.abs() < 1e-6 || k < 1e-6 {
+            return;
+        }
+        let s = -0.5f32.copysign(cr);
+        let (p, q) = ((-u.1 * s, u.0 * s), (-v.1 * s, v.0 * s));
+        let n = ((p.0 + q.0) / k, (p.1 + q.1) / k);
+        let l = n.0.hypot(n.1);
+        let j = (p.0 * n.0 + p.1 * n.1) / l;
+        let f = if l > 5.0 { (5.0 - j) / (l - j) } else { 1.0 };
+        let c = |e: P2| (b.0 + e.0 + (n.0 - e.0) * f, b.1 + e.1 + (n.1 - e.1) * f);
+        self.poly(&[b, (b.0 + p.0, b.1 + p.1), c(p), c(q), (b.0 + q.0, b.1 + q.1)]);
+    }
+    fn paint(&self, cv: &mut Canvas, x: i32, y: i32, c: Color) {
+        for (i, m) in self.m.iter().enumerate().filter(|m| *m.1 != 0) {
+            cv.px(x + i as i32 % self.w, y + i as i32 / self.w, c, m.count_ones() as f32 / 32.0);
+        }
+    }
+}
+
+/// The sidebar's graph: 60 whole-pixel points, no grid. Missing history counts
+/// as zero, and the last row and column are left to the frame.
+fn mini_chart(cx: &mut Cx, r: Rect, series: &[Series], max: f32, col: Chart, mark: i32) {
+    if r.w < 4 || r.h < 4 || !cx.cv.visible(r) {
+        return;
+    }
+    let th = cx.th;
+    let (w, h) = (r.w - 1, r.h - 1);
+    cx.cv.fill(r, th.side_chart);
+    cx.cv.frame(r, 1, th.border);
+    for (x, y, a) in [(r.x, r.y, 0.094), (r.x + w, r.y, 0.094), (r.x, r.y + h, 0.036), (r.x + w, r.y + h, 0.036)] {
+        cx.cv.fill(Rect::new(x, y, 1, 1), Color::rgb(0xffffff).alpha(a));
+    }
+    if mark > 0 {
+        let y = (h - (mark as f32 * h as f32 / 100.0 + 0.5) as i32) as f32;
+        let mut g = Ras::new(w, h);
+        g.line((1.0, y), ((w - 1) as f32, y));
+        g.paint(cx.cv, r.x, r.y, col.line);
+    }
+    for s in series {
+        let mut p: Vec<P2> = (0..60).map(|i| {
+            let v = (s.0.ago(59 - i).unwrap_or(0.0) / max).clamp(0.0, 1.0);
+            ((i as f32 * w as f32 / 59.0 + 0.5).floor(), (h - (v * h as f32) as i32) as f32)
+        }).collect();
+        let mut g = Ras::new(w, h);
+        if s.1 {
+            g.dots(&p);
+        } else {
+            p.extend([(w as f32, h as f32), (0.0, h as f32)]);
+            g.poly(&p);
+            g.paint(cx.cv, r.x, r.y, col.fill.alpha(if th.dark { 0.4 } else { 0.302 }));
+            g = Ras::new(w, h);
+            for i in 0..p.len() {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                if a != b {
+                    g.line(a, b);
+                }
+            }
+        }
+        g.paint(cx.cv, r.x, r.y, col.line);
+    }
+}
+
+/// A sidebar line is several text elements, each with its own left padding.
+fn pieces(l: &str) -> Vec<(i32, &str)> {
+    if let Some(i) = l.find("R: ").filter(|_| l.starts_with("S: ")) {
+        return vec![(1, &l[..3]), (1, &l[3..i]), (1, &l[i..i + 3]), (1, &l[i + 3..])];
+    }
+    match l.split_once("% ") {
+        Some((a, b)) => vec![(1, &l[..a.len() + 1]), (5, b)],
+        None => vec![(1, l)],
+    }
+}
+
+/// "Hide graphs" icon: a ringed disc from a 16 px picture squeezed into 11 rows.
+fn dot(cx: &mut Cx, x: i32, y: i32, c: Color, fill: f32) {
+    let (w, h) = (cx.d(16), cx.d(11));
+    for j in 0..h {
+        for i in 0..w {
+            let d = ((i * 16 / w) as f32 - 7.5).hypot((j * 16 / h) as f32 - 6.5);
+            let disc = (6.5 - d).clamp(0.0, 1.0);
+            cx.cv.px(x + i, y + j, c, (7.5 - d).clamp(0.0, 1.0) - disc * (1.0 - fill));
+        }
+    }
+}
+
 pub fn resources(p: &Perf) -> Vec<Res> {
     let mut v = vec![Res::Cpu, Res::Mem];
     v.extend(p.disks.iter().map(|d| Res::Disk(d.index)));
@@ -392,7 +563,7 @@ pub fn resources(p: &Perf) -> Vec<Res> {
 
 impl PerfUi {
     pub fn new() -> PerfUi {
-        PerfUi { sel: Res::Cpu, side_w: 250, side_scroll: 0, scroll: 0, summary: 0, hover: PHit::None, engines: [0; 4], engines_for: 0, zones: Vec::new(), tips: Vec::new(), rect: Rect::default(), content_h: 0, level: Vec::new() }
+        PerfUi { sel: Res::Cpu, side_w: 218, side_scroll: 0, scroll: 0, summary: 0, hover: PHit::None, engines: [0; 4], engines_for: 0, zones: Vec::new(), tips: Vec::new(), rect: Rect::default(), content_h: 0, focus: None, dots: false, scale: 1.0, level: Vec::new() }
     }
     pub fn hit(&self, x: i32, y: i32) -> PHit {
         self.zones.iter().rev().find(|z| z.0.has(x, y)).map_or(PHit::None, |z| z.1)
@@ -403,25 +574,49 @@ impl PerfUi {
     pub fn wheel(&mut self, x: i32, dy: i32, s: f32, p: &Perf) {
         if self.summary == 2 || x < self.rect.x + (self.side_w as f32 * s) as i32 && self.summary == 0 {
             let tot = self.side_total(p, s);
-            self.side_scroll = (self.side_scroll - dy).min(tot - self.rect.h).max(0);
+            self.side_scroll = (self.side_scroll - dy).min(tot - self.side_view(s)).max(0);
         } else {
             self.scroll = (self.scroll - dy).min(self.content_h - self.rect.h).max(0);
         }
     }
-    fn item_h(r: &Res) -> i32 {
+    /// The rows on show with their index in `resources`. Graphs leave no room for
+    /// adapters that are not connected.
+    fn rows(&self, p: &Perf) -> Vec<(usize, Res)> {
+        let off = |r: &Res| !self.dots && p.nets.iter().any(|n| !n.up && *r == Res::Net(n.luid));
+        resources(p).into_iter().enumerate().filter(|(_, r)| !off(r)).collect()
+    }
+    fn item_h(&self, r: &Res) -> i32 {
         match r {
-            Res::Cpu | Res::Mem | Res::Net(_) => 65,
-            Res::Disk(_) | Res::Gpu(_) => 72,
+            Res::Cpu | Res::Mem if self.dots => 51,
+            Res::Cpu | Res::Mem => 60,
+            _ => 66,
         }
     }
     fn side_total(&self, p: &Perf, s: f32) -> i32 {
-        resources(p).iter().map(|r| (Self::item_h(r) as f32 * s).round() as i32).sum()
+        self.rows(p).iter().map(|r| (self.item_h(&r.1) as f32 * s).round() as i32).sum()
     }
+    /// The list starts 7 px down the page.
+    fn side_view(&self, s: f32) -> i32 {
+        self.rect.h - (7.0 * s).round() as i32
+    }
+    /// Arrows move the focus; Enter selects.
     pub fn step(&mut self, p: &Perf, d: i32) {
-        let v = resources(p);
-        let i = v.iter().position(|r| *r == self.sel).unwrap_or(0) as i32;
-        self.sel = v[(i + d).clamp(0, v.len() as i32 - 1) as usize];
-        self.scroll = 0;
+        let v = self.rows(p);
+        let from = self.focus.filter(|_| FOCUS.with(|f| f.get())).unwrap_or(self.sel);
+        let i = v.iter().position(|r| r.1 == from).unwrap_or(0) as i32;
+        let i = (i + d).clamp(0, v.len() as i32 - 1) as usize;
+        self.focus = Some(v[i].1);
+        FOCUS.with(|f| f.set(true));
+        let s = self.scale;
+        let h = |r: &(usize, Res)| (self.item_h(&r.1) as f32 * s).round() as i32;
+        let top: i32 = v[..i].iter().map(h).sum();
+        self.side_scroll = self.side_scroll.min(top).max(top + h(&v[i]) - self.side_view(s));
+    }
+    pub fn enter(&mut self) {
+        if let Some(r) = self.focus.filter(|_| FOCUS.with(|f| f.get())) {
+            self.sel = r;
+            self.scroll = 0;
+        }
     }
 
     pub fn paint(&mut self, cx: &mut Cx, r: Rect, p: &Perf, st: &Settings) {
@@ -432,27 +627,35 @@ impl PerfUi {
         if !resources(p).contains(&self.sel) {
             self.sel = Res::Cpu;
         }
+        (self.dots, self.scale) = (st.side_graphs == 0, cx.s);
+        if let Some(n) = p.nets.iter().find(|n| n.up).filter(|_| !self.rows(p).iter().any(|r| r.1 == self.sel)) {
+            self.sel = Res::Net(n.luid);
+        }
         let sw = cx.d(self.side_w);
         match self.summary {
             1 => self.pane(cx, r, p, st, true),
-            2 => self.side(cx, r, p, st),
+            2 => self.side(cx, r, p),
             _ => {
                 let side = Rect::new(r.x, r.y, sw, r.h);
-                self.side(cx, side, p, st);
+                self.side(cx, side, p);
                 let pane = Rect::new(r.x + sw, r.y, r.w - sw, r.h);
                 self.pane(cx, pane, p, st, false);
-                self.zones.push((Rect::new(r.x + sw - cx.d(3), r.y, cx.d(7), r.h), PHit::Splitter));
+                self.zones.push((Rect::new(r.x + sw - cx.d(8), r.y, cx.d(8), r.h), PHit::Splitter));
             }
         }
     }
 
-    fn side(&mut self, cx: &mut Cx, r: Rect, p: &Perf, st: &Settings) {
+    fn side(&mut self, cx: &mut Cx, r: Rect, p: &Perf) {
         let th = cx.th;
         self.zones.push((r, PHit::SideBg));
+        let r = Rect::new(r.x, r.y + cx.d(7), r.w - if self.summary == 2 { 0 } else { cx.d(8) }, self.side_view(cx.s));
+        let tot = self.side_total(p, cx.s);
+        let bar = if tot > r.h { cx.d(17) } else { 0 };
+        self.side_scroll = self.side_scroll.min(tot - r.h).max(0);
         let mut y = r.y - self.side_scroll;
-        for (i, res) in resources(p).iter().enumerate() {
-            let h = cx.d(Self::item_h(res));
-            let q = Rect::new(r.x, y, r.w, h);
+        for (i, res) in self.rows(p) {
+            let h = cx.d(self.item_h(&res));
+            let q = Rect::new(r.x + cx.d(3), y, r.w - cx.d(5) - bar, h);
             y += h;
             if q.b() <= r.y || q.y >= r.b() {
                 continue;
@@ -461,53 +664,77 @@ impl PerfUi {
             if !cx.cv.visible(q) {
                 continue;
             }
-            let (sel, hov) = (self.sel == *res && self.summary != 2, self.hover == PHit::Side(i));
+            let key = self.focus == Some(res) && FOCUS.with(|f| f.get());
+            let lit = key || self.hover == PHit::Side(i) || self.sel == res;
             cx.cv.with_clip(r, |cv| {
                 let mut c = Cx { cv, tx: cx.tx, th, s: cx.s, icons: cx.icons, ipx: cx.ipx };
                 let cx = &mut c;
-                if sel || hov {
-                    let bg = q.inset(cx.d(5), cx.d(2), cx.d(5), cx.d(2));
-                    cx.cv.round(bg, 4.0 * cx.s, if sel && hov { th.sel_hover } else if sel { th.sel } else { th.hover });
+                if lit {
+                    cx.cv.fill(q, th.side_sel);
                 }
-                let (col, mut series, max): (Chart, Vec<Series>, f32) = match res {
-                    Res::Cpu => (th.cpu, vec![Series(&p.cpu.hist, false, true)], 100.0),
-                    Res::Mem => (th.mem, vec![Series(&p.mem.hist, false, true)], p.mem.total as f32),
-                    Res::Disk(d) => (th.disk, p.disks.iter().filter(|x| x.index == *d).map(|d| Series(&d.h_active, false, true)).collect(), 100.0),
-                    Res::Net(l) => {
-                        let n = p.nets.iter().find(|n| n.luid == *l);
-                        let m = n.map_or(1.0, |n| pick(&NET, n.h_send.max().max(n.h_recv.max())).0);
-                        (th.net, n.iter().flat_map(|n| [Series(&n.h_recv, false, true), Series(&n.h_send, true, false)]).collect(), m)
-                    }
-                    Res::Gpu(l) => (th.gpu, p.gpus.iter().filter(|g| g.luid == *l).map(|g| Series(&g.hist, false, true)).collect(), 100.0),
-                };
-                let mut x = q.x + cx.d(20);
-                if st.side_graphs != 0 {
-                    let g = Rect::new(x, q.y + cx.d(10), cx.d(60), cx.d(45));
-                    graph(cx, g, &series, max, None, col, p.ticks, true);
-                    x += cx.d(70);
+                if key {
+                    cx.cv.frame(q, 1, th.rule);
+                }
+                let mut x = q.x + cx.d(10);
+                let y = q.y + cx.d(10);
+                if self.dots {
+                    let i = match res {
+                        Res::Cpu => 0,
+                        Res::Mem => 1,
+                        Res::Disk(_) => 2,
+                        Res::Net(l) if p.nets.iter().any(|n| n.luid == l && !n.up) => 5,
+                        Res::Net(_) => 3,
+                        Res::Gpu(_) => 4,
+                    };
+                    dot(cx, x, y, th.dots[i], [0.4, 0.3, 0.3, 0.3, 0.4, 0.0][i]);
+                    x += cx.d(32);
                 } else {
-                    let v = series.first().map_or(0.0, |s| s.0.last() / max).clamp(0.0, 1.0);
-                    let g = Rect::new(x, q.y + (q.h - cx.d(32)) / 2, cx.d(16), cx.d(32));
-                    cx.cv.circle(g.x as f32 + 8.0 * cx.s, q.y as f32 + 22.0 * cx.s, (3.0 + 4.0 * v) * cx.s, col.line);
-                    x += cx.d(26);
+                    let g = Rect::new(x, y, cx.d(60), q.h - cx.d(20));
+                    match res {
+                        Res::Cpu => mini_chart(cx, g, &[Series(&p.cpu.hist, false, true)], 100.0, th.cpu, 0),
+                        Res::Mem => mini_chart(cx, g, &[Series(&p.mem.hist, false, true)], p.mem.total as f32, th.mem, 0),
+                        Res::Disk(d) => {
+                            if let Some(d) = p.disks.iter().find(|x| x.index == d) {
+                                mini_chart(cx, g, &[Series(&d.h_active, false, true)], 100.0, th.disk, 0);
+                            }
+                        }
+                        Res::Net(l) => {
+                            if let Some(n) = p.nets.iter().find(|n| n.luid == l) {
+                                let &(m, _, mark, _) = pick(&NET, n.h_send.max().max(n.h_recv.max()));
+                                mini_chart(cx, g, &[Series(&n.h_recv, false, true), Series(&n.h_send, true, false)], m, th.net, mark);
+                            }
+                        }
+                        Res::Gpu(l) => {
+                            if let Some(d) = p.gpus.iter().find(|x| x.luid == l) {
+                                mini_chart(cx, g, &[Series(&d.hist, false, true)], 100.0, th.gpu, 0);
+                            }
+                        }
+                    }
+                    x += cx.d(70);
                 }
-                series.clear();
-                let w = q.r() - x - cx.d(10);
-                let (title, lines) = side_text(p, res);
-                let mut ty = q.y + cx.d(8);
-                cx.tx.draw(cx.cv, Rect::new(x, ty, w, cx.d(21)), &title, font::UI16, th.text, Al::L);
+                let (title, lines) = side_text(p, &res);
+                let w = q.r() - x;
+                let mut ty = q.y + cx.d(5);
+                cx.tx.draw(cx.cv, Rect::new(x, ty, w, cx.d(21)), &title, font::UI16, th.cell, Al::L);
                 ty += cx.d(21);
                 for l in lines {
-                    cx.tx.draw(cx.cv, Rect::new(x, ty, w, cx.d(16)), &l, font::UI, th.dim, Al::L);
-                    ty += cx.d(16);
+                    let mut tx = x;
+                    for (gap, s) in pieces(&l) {
+                        tx += cx.d(gap);
+                        cx.tx.draw(cx.cv, Rect::new(tx, ty + cx.d(1), x + w - tx, cx.d(15)), s, font::UI, th.dim, Al::L);
+                        tx += cx.tx.width(s, font::UI).ceil() as i32;
+                    }
+                    ty += cx.d(15);
                 }
             });
         }
-        let tot = self.side_total(p, cx.s);
-        if tot > r.h {
-            let h = (r.h * r.h / tot).max(cx.d(30));
-            let ty = r.y + (r.h - h) * self.side_scroll / (tot - r.h).max(1);
-            bar_thumb(cx, Rect::new(r.r() - cx.d(8), ty, cx.d(6), h), false, false);
+        if bar > 0 {
+            let t = Rect::new(r.r() - bar, r.y, bar, r.h);
+            cx.cv.fill(t, th.scroll_track);
+            let room = r.h - 2 * bar;
+            let h = (room as i64 * r.h as i64 / tot as i64) as i32;
+            let y = t.y + bar + ((room - h) as i64 * self.side_scroll as i64 / (tot - r.h) as i64) as i32;
+            bar_thumb(cx, Rect::new(t.x, y, bar + 1, h), false, false);
         }
     }
 
@@ -1055,4 +1282,26 @@ fn info(p: &Perf, r: &Res, _st: &Settings) -> Info {
 /// Disks lose the part megabyte first.
 fn whole(v: u64) -> String {
     size(v >> 20 << 20)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn sidebar_lines_split_into_elements() {
+        assert_eq!(pieces("S: 1.2 R: 0 Kbps"), [(1, "S: "), (1, "1.2 "), (1, "R: "), (1, "0 Kbps")]);
+        assert_eq!(pieces("42% 3.40 GHz"), [(1, "42%"), (5, "3.40 GHz")]);
+        assert_eq!(pieces("7% (49 °C)"), [(1, "7%"), (5, "(49 °C)")]);
+        assert_eq!(pieces("SSD (NVMe)"), [(1, "SSD (NVMe)")]);
+        assert_eq!([0.0, 100_001.0, 3e6, 9e11].map(|v| (pick(&NET, v).0, pick(&NET, v).2)), [(100e3, 0), (500e3, 90), (5e6, 75), (100e9, 10)]);
+    }
+    #[test]
+    fn hairlines_cover_what_gdiplus_covers() {
+        let mut g = Ras::new(6, 3);
+        g.line((0.0, 1.0), (4.0, 1.0));
+        assert_eq!(g.m[6..12].iter().map(|m| m.count_ones()).collect::<Vec<_>>(), [24, 32, 32, 32, 24, 0]);
+        let mut g = Ras::new(6, 3);
+        g.dots(&[(0.0, 1.0), (5.0, 1.0)]);
+        assert_eq!(g.m[6..12].iter().map(|m| m.count_ones()).collect::<Vec<_>>(), [16; 6]);
+    }
 }
