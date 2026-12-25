@@ -1,0 +1,2867 @@
+//! Window state, layout, painting and input.
+use crate::dialog::{self, Check, Dialog, Part};
+use crate::engine::*;
+use crate::gfx::*;
+use crate::history::{self, HistItem};
+use crate::list::*;
+use crate::menu::{Menu, MI};
+use crate::model::{self, *};
+use crate::perfpage::*;
+use crate::settings::*;
+use crate::sys::procs::*;
+use crate::sys::services::Ctl;
+use crate::sys::{actions, services, startup, users, util::*};
+use crate::textbox::*;
+use crate::theme::*;
+use std::collections::HashSet;
+use std::sync::Arc;
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::UI::Input::KeyboardAndMouse::*;
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Cmd {
+    None,
+    RunTask, EndTask, EndTree, Restart, Eco, SwitchTo, Expand, Collapse, ExpandAll, CollapseAll, Group,
+    GoDetails, OpenLoc, Search, Props, GoServices, Debug, Dump, KDumpFull, KDumpStacks, DumpSettings, WaitChain, Virt, Affinity,
+    Prio(u32), OnTop, MemPct(bool), DiskPct(bool), NetPct(bool),
+    ColToggle(u16), Columns, HideCol(u16), FitCol(u16),
+    Copy, ResMon, NetDetails, CpuGraph(u8), Kernel, Summary, View(Res), SideGraphs, GpuSingle(bool), EngineSel(u8, u8),
+    OpenApp, ClearHistory, Enable, Disable, TaskScheduler,
+    Disconnect, SignOut, Connect, Message, ManageUsers,
+    SvcStart, SvcStop, SvcRestart, OpenServices,
+    Speed(u8), Refresh, Theme(u8), StartPage(u8), Reset, Feedback, Exit, Restore, CopyRow, Nav(Page), Admin,
+}
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Id {
+    None,
+    Burger,
+    Nav(Page),
+    Admin,
+    Search,
+    SearchGo,
+    SearchClear,
+    Cmd(Cmd),
+    More,
+    ResetFilter,
+    ClearHistory,
+    Card(u8),
+    Combo(u8),
+    SetCheck(u8),
+    Link,
+}
+struct Widget {
+    r: Rect,
+    id: Id,
+    on: bool,
+    tip: &'static str,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Drag {
+    None,
+    Bar(bool, i32),
+    ColEdge(u16, i32),
+    Header(u16, i32),
+    Splitter,
+    PerfBar(i32),
+    Search,
+    Input(usize),
+    SetBar(i32),
+}
+#[derive(PartialEq, Clone, Copy)]
+enum Tab {
+    Proc,
+    Hist,
+    Start,
+    Users,
+    Det,
+    Svc,
+}
+struct Button {
+    glyph: &'static str,
+    label: &'static str,
+    cmd: Cmd,
+    tip: &'static str,
+    on: bool,
+}
+/// Where a command is aimed.
+#[derive(Clone)]
+pub struct Target {
+    pub pids: Vec<u32>,
+    pub pid: u32,
+    pub name: String,
+    pub image: String,
+    pub path: String,
+    pub hwnd: Option<isize>,
+    /// The row *is* the window, so End task closes just that window.
+    pub win_only: bool,
+    pub eco: bool,
+    pub kind: u8,
+}
+
+pub type Modal = Box<dyn FnOnce(HWND)>;
+
+pub struct App {
+    pub hwnd: HWND,
+    pub eng: Arc<Engine>,
+    pub st: Settings,
+    pub th: Theme,
+    pub tx: Text,
+    pub s: f32,
+    pub w: i32,
+    pub h: i32,
+    pub page: Page,
+    pub snap: Option<Box<Snap>>,
+    pub model: Model,
+    lists: [List; 6],
+    pub search: TextBox,
+    hot: Id,
+    down: Id,
+    drag: Drag,
+    wid: Vec<Widget>,
+    overflow: Vec<Cmd>,
+    pub dlg: Option<Dialog>,
+    pub perf: PerfUi,
+    pub modal: Vec<Modal>,
+    pub active: bool,
+    pub visible: bool,
+    pub elevated: bool,
+    start: Vec<startup::Item>,
+    start_loaded: bool,
+    bios: Option<f32>,
+    hist: Vec<HistItem>,
+    hist_state: u8,
+    hist_gen: u32,
+    caret: bool,
+    svc_icon: u32,
+    user_icon: u32,
+    app_icon: Option<crate::sys::icons::Pix>,
+    icon_px: i32,
+    open_users: HashSet<u64>,
+    cards: [bool; 4],
+    set_scroll: i32,
+    set_h: i32,
+    pub mouse: (i32, i32),
+    tip_text: String,
+    pub tray: Option<crate::tray::Tray>,
+    typed: (u64, String),
+    dirty: bool,
+    pub first_paint: bool,
+    buf: Vec<u32>,
+    bufdc: Option<(HDC, HBITMAP, *mut u32, i32, i32)>,
+}
+
+const RAIL: i32 = 50;
+const OPEN: i32 = 200;
+const TOP: i32 = 52;
+
+impl App {
+    pub fn new(eng: Arc<Engine>, st: Settings, page: Page, s: f32) -> App {
+        let tx = Text::new(s).expect("DirectWrite");
+        let th = Theme::load(st.theme);
+        let lists = [
+            List::new("processes", PROC_COLS, true, c::NAME, false, &st),
+            List::new("history", HISTORY_COLS, false, 1, false, &st),
+            List::new("startup", STARTUP_COLS, false, 1, false, &st),
+            List::new("users", USER_COLS, true, c::NAME, false, &st),
+            List::new("details", DETAIL_COLS, false, 1, false, &st),
+            List::new("services", SERVICE_COLS, false, 1, false, &st),
+        ];
+        let icon_px = (16.0 * s).round() as i32;
+        App {
+            hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
+            overflow: Vec::new(), dlg: None, perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_state: 0, hist_gen: 0, caret: false,
+            svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [false; 4], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tray: None, typed: (0, String::new()),
+            dirty: true, first_paint: true, buf: Vec::new(), bufdc: None,
+        }
+    }
+    pub fn d(&self, v: i32) -> i32 {
+        (v as f32 * self.s).round() as i32
+    }
+    fn tab(p: Page) -> Option<Tab> {
+        Some(match p {
+            Page::Processes => Tab::Proc,
+            Page::AppHistory => Tab::Hist,
+            Page::Startup => Tab::Start,
+            Page::Users => Tab::Users,
+            Page::Details => Tab::Det,
+            Page::Services => Tab::Svc,
+            _ => return None,
+        })
+    }
+    fn list(&self) -> Option<&List> {
+        Self::tab(self.page).map(|t| &self.lists[t as usize])
+    }
+    fn list_mut(&mut self) -> Option<&mut List> {
+        Self::tab(self.page).map(|t| &mut self.lists[t as usize])
+    }
+
+    // ---- geometry ----------------------------------------------------------
+    fn chrome(&self) -> bool {
+        self.page != Page::Performance || self.perf.summary == 0
+    }
+    fn nav_w(&self) -> i32 {
+        self.d(if self.st.nav_open != 0 { OPEN } else { RAIL })
+    }
+    fn content(&self) -> Rect {
+        if !self.chrome() {
+            return Rect::new(0, 0, self.w, self.h);
+        }
+        let x = self.nav_w();
+        let y = self.d(TOP + 1);
+        Rect::new(x, y, self.w - x, self.h - y)
+    }
+    fn body(&self) -> Rect {
+        let c = self.content();
+        if !self.chrome() {
+            return c;
+        }
+        let h = self.d(51);
+        Rect::new(c.x, c.y + h, c.w, (c.h - h).max(0))
+    }
+    fn band(&self) -> i32 {
+        match self.page {
+            Page::Startup => self.d(34),
+            Page::AppHistory => self.d(56),
+            _ => 0,
+        }
+    }
+    pub fn search_rect(&self) -> Rect {
+        let w = self.d(328).min(self.w - self.d(200) - self.d(160)).max(self.d(36));
+        let x = ((self.w - w) / 2).max(self.d(150)) - if self.w > self.d(700) { self.d(15) } else { 0 };
+        Rect::new(x.min(self.w - self.d(146) - w), self.d(10), w, self.d(32))
+    }
+
+    // ---- lifecycle ------------------------------------------------------------
+    pub fn resize(&mut self, w: i32, h: i32) {
+        if (w, h) != (self.w, self.h) {
+            (self.w, self.h) = (w, h);
+            self.layout();
+        }
+    }
+    pub fn set_scale(&mut self, s: f32) {
+        self.s = s;
+        self.tx.set_scale(s);
+        let (old, px) = (self.icon_px, (16.0 * s).round() as i32);
+        if px != old {
+            // Icons already loaded are resampled; new ones load at the new size.
+            self.eng.icon_px.store(px, std::sync::atomic::Ordering::Relaxed);
+            for i in self.eng.icons.lock().unwrap().iter_mut() {
+                *i = crate::sys::icons::rescale(i, old, px);
+            }
+            self.icon_px = px;
+            self.load_app_icon();
+        }
+        self.layout();
+        self.inv();
+    }
+    pub fn inv(&self) {
+        self.inv_rect(Rect::new(0, 0, self.w, self.h));
+    }
+    pub fn inv_rect(&self, r: Rect) {
+        if !self.hwnd.is_invalid() && !r.empty() {
+            unsafe {
+                let _ = InvalidateRect(Some(self.hwnd), Some(&r.win()), false);
+            }
+        }
+    }
+    pub fn reload_theme(&mut self) {
+        self.th = Theme::load(self.st.theme);
+        crate::win::apply_theme(self.hwnd, &self.th);
+        self.inv();
+    }
+    fn data_live(&self) -> bool {
+        self.visible
+    }
+    pub fn on_snap(&mut self) {
+        // Holding Ctrl freezes the numbers so a row can be read.
+        if self.active && self.snap.as_ref().is_some_and(|s| s.rates) && unsafe { GetAsyncKeyState(VK_CONTROL.0 as i32) } < 0 {
+            return;
+        }
+        let Some(s) = self.eng.snap.lock().unwrap().take() else { return };
+        self.snap = Some(s);
+        if let (Some(t), Some(s)) = (&mut self.tray, &self.snap) {
+            t.update(&s.perf, &self.th);
+        }
+        if self.data_live() {
+            self.rebuild();
+            self.inv_rect(self.body());
+            self.sync_commands();
+        }
+    }
+    pub fn on_meta(&mut self) {
+        if self.data_live() && matches!(self.page, Page::Processes | Page::Details | Page::Users) {
+            self.rebuild();
+            self.inv_rect(self.body());
+        }
+    }
+    pub fn rebuild(&mut self) {
+        let filter = self.search.str();
+        let App { snap: Some(s), model, lists, st, page, open_users, .. } = self else { return };
+        match *page {
+            Page::Processes => {
+                model.build(s);
+                model.rows(s, &mut lists[Tab::Proc as usize], st, &filter);
+            }
+            Page::Details => detail_rows(s, &mut lists[Tab::Det as usize], st, &filter),
+            Page::Services => service_rows(s, &mut lists[Tab::Svc as usize], &filter),
+            Page::Users => {
+                model.build(s);
+                user_rows(s, &mut lists[Tab::Users as usize], open_users, &filter, model);
+            }
+            Page::Startup => self.start_rows(),
+            Page::AppHistory => self.hist_rows(),
+            _ => {}
+        }
+        if self.drag == Drag::None {
+            let (x, y) = self.mouse;
+            self.hover_at(x, y, false);
+        }
+    }
+    pub fn go(&mut self, p: Page) {
+        if self.page == p {
+            return;
+        }
+        self.page = p;
+        self.eng.need_users.store(p == Page::Users, std::sync::atomic::Ordering::Relaxed);
+        self.hot = Id::None;
+        if p == Page::Users {
+            self.eng.refresh();
+        }
+        if p == Page::Startup && !self.start_loaded {
+            self.load_startup();
+        }
+        if p == Page::AppHistory && self.hist_state == 0 {
+            self.load_history();
+        }
+        if matches!(p, Page::Services) && self.svc_icon == u32::MAX {
+            let px = self.icon_px;
+            self.svc_icon = crate::sys::icons::own(crate::sys::icons::tm::SERVICE, px).map_or(0, |i| self.eng.add_icon(i));
+        }
+        if p == Page::Users && self.user_icon == u32::MAX {
+            let px = self.icon_px;
+            self.user_icon = crate::sys::icons::own(crate::sys::icons::tm::USER, px).map_or(0, |i| self.eng.add_icon(i));
+        }
+        self.rebuild();
+        self.layout();
+        self.inv();
+    }
+    fn load_startup(&mut self) {
+        self.start_loaded = true;
+        self.bios = startup::bios_seconds();
+        let (e, px) = (self.eng.clone(), self.icon_px);
+        self.eng.job(
+            move || {
+                let v = startup::list();
+                let ic: Vec<u32> = v.iter().map(|i| crate::sys::icons::from_file(&i.path, 0, px).map_or(0, |p| e.add_icon(p))).collect();
+                (v, ic)
+            },
+            |a, (v, ic)| {
+                a.start = v;
+                a.start.iter_mut().zip(ic).for_each(|(i, c)| i.icon = c);
+                a.rebuild();
+                a.sync_commands();
+                a.inv();
+            },
+        );
+    }
+    fn load_history(&mut self) {
+        self.hist_state = 1;
+        let since = (self.st.hist_since_hi as u64) << 32 | self.st.hist_since_lo as u64;
+        self.hist_gen += 1;
+        let (e, px, g) = (self.eng.clone(), self.icon_px, self.hist_gen);
+        let _ = std::thread::Builder::new().stack_size(512 << 10).spawn(move || history::load(g, since as i64, &e, px));
+    }
+    /// Partial results arrive while the helper walks back through the month.
+    pub fn history(&mut self, gen: u32, v: Vec<HistItem>, end: bool) {
+        if gen != self.hist_gen {
+            return;
+        }
+        self.hist = v;
+        if end {
+            self.hist_state = 2;
+        }
+        self.rebuild();
+        self.inv();
+    }
+    /// Caret blink and progress animation; false stops the timer.
+    pub fn tick(&mut self) -> bool {
+        if self.needs_tick() {
+            if let Some(d) = &self.dlg {
+                self.inv_rect(d.rect);
+            }
+            return true;
+        }
+        let on = self.text_focus();
+        let phase = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() } / 530 % 2 == 0;
+        if on && phase != self.caret {
+            self.caret = phase;
+            self.inv_rect(self.search_rect());
+            if let Some(d) = &self.dlg {
+                self.inv_rect(d.rect);
+            }
+        }
+        on
+    }
+    /// Scripted state for off-screen renders.
+    pub fn demo(&mut self, script: &str) {
+        for c in script.split(';') {
+            let (k, v) = c.split_once('=').unwrap_or((c, ""));
+            let n: i32 = v.parse().unwrap_or(0);
+            match k {
+                "search" => {
+                    self.search.clear();
+                    self.search.insert(v);
+                    self.filter_changed();
+                }
+                "sel" => {
+                    if let Some(l) = self.list_mut() {
+                        if (n as usize) < l.rows.len() {
+                            l.select(n as usize, false, false);
+                        }
+                    }
+                }
+                "sort" => {
+                    if let Some(l) = self.list_mut() {
+                        l.sort = n as u16;
+                        l.desc = true;
+                    }
+                }
+                "allcols" => {
+                    if let Some(l) = self.list_mut() {
+                        l.cols.iter_mut().for_each(|c| c.on = true);
+                    }
+                }
+                "hscroll" => {
+                    if let Some(l) = self.list_mut() {
+                        l.hscroll = n;
+                        l.clamp();
+                    }
+                }
+                "scroll" => {
+                    if let Some(l) = self.list_mut() {
+                        l.scroll = n;
+                        l.clamp();
+                    }
+                    self.set_scroll = n;
+                }
+                "res" => {
+                    if let Some(r) = self.snap.as_ref().and_then(|s| resources(&s.perf).get(n as usize).copied()) {
+                        self.perf.sel = r;
+                    }
+                }
+                "summary" => self.perf.summary = n as u8,
+                "mouse" => {
+                    let (x, y) = v.split_once(',').unwrap_or(("0", "0"));
+                    self.layout();
+                    self.mouse_move(x.parse().unwrap_or(0), y.parse().unwrap_or(0));
+                }
+                "expand" => self.cmd(Cmd::ExpandAll),
+                "cards" => self.cards = [true; 4],
+                "eco" => self.eco(),
+                "columns" => self.columns(),
+                "affinity" => self.affinity(),
+                "net" => self.net_details(),
+                "end" => self.end_task(false),
+                "inactive" => self.active = false,
+                "wait" => self.wait_chain(),
+                "report" => {
+                    if let Some(s) = &self.snap {
+                        println!("{}", self.perf.report(&s.perf, &self.st));
+                    }
+                }
+                "dump-rows" => {
+                    if let (Some(l), Some(s)) = (self.list(), self.snap.as_deref()) {
+                        for r in l.rows.iter().take(n.max(1) as usize) {
+                            println!("{}", l.cols.iter().filter(|c| c.on).map(|c| self.any_cell(r, c.id, s).text.into_owned()).collect::<Vec<_>>().join(" | "));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // ---- startup / history tables ------------------------------------------------
+    fn start_rows(&mut self) {
+        let f = self.search.str().trim().to_lowercase();
+        let mut v: Vec<usize> = (0..self.start.len()).filter(|&i| f.is_empty() || self.start[i].name.to_lowercase().contains(&f) || self.start[i].publisher.to_lowercase().contains(&f)).collect();
+        let (by, desc) = (self.lists[Tab::Start as usize].sort, self.lists[Tab::Start as usize].desc);
+        v.sort_by_cached_key(|&i| {
+            let t = &self.start[i];
+            let (n, s) = match by {
+                2 => (0, t.publisher.to_lowercase()),
+                3 => (0, (if t.enabled { "Enabled" } else { "Disabled" }).to_string()),
+                4 => (["None", "Not measured", "Low", "Medium", "High"].iter().position(|x| *x == t.impact()).unwrap_or(0) as i64, String::new()),
+                5 => (0, t.kind.to_string()),
+                6 => (t.cost.map_or(-1, |c| c.1 as i64), String::new()),
+                7 => (t.cost.map_or(-1, |c| c.0 as i64), String::new()),
+                9 => (t.disabled_time, String::new()),
+                10 => (0, t.command.to_lowercase()),
+                _ => (0, String::new()),
+            };
+            (n, s, t.name.to_lowercase())
+        });
+        if desc {
+            v.reverse();
+        }
+        let rows = v.into_iter().map(|i| Row { key: hash(&format!("{:?}", self.start[i].src)), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect();
+        self.lists[Tab::Start as usize].rows = rows;
+        self.lists[Tab::Start as usize].relayout();
+    }
+    fn hist_rows(&mut self) {
+        let f = self.search.str().trim().to_lowercase();
+        let all = self.st.all_history != 0;
+        let mut v: Vec<usize> = (0..self.hist.len()).filter(|&i| (all || self.hist[i].packaged) && (f.is_empty() || self.hist[i].name.to_lowercase().contains(&f))).collect();
+        let l = &mut self.lists[Tab::Hist as usize];
+        let h = &self.hist;
+        v.sort_by_cached_key(|&i| (h[i].value(l.sort), h[i].name.to_lowercase()));
+        if l.desc {
+            v.reverse();
+        }
+        l.rows = v.into_iter().map(|i| Row { key: hash(&h[i].id), kind: Kind::Item, expand: None, idx: i as u32, sub: 0 }).collect();
+        l.relayout();
+    }
+    fn start_cell(i: &startup::Item, id: u16, snap: Option<&Snap>) -> Cell {
+        match id {
+            1 => Cell { text: i.name.clone().into(), icon: Some(i.icon), ..Default::default() },
+            2 => i.publisher.clone().into(),
+            3 => if i.enabled { "Enabled" } else { "Disabled" }.into(),
+            4 => i.impact().into(),
+            5 => i.kind.into(),
+            6 => i.cost.map_or(String::new(), |c| format!("{} MB", commas1(c.1 as f64 / 1048576.0))).into(),
+            7 => i.cost.map_or(String::new(), |c| format!("{} ms", commas(c.0))).into(),
+            8 => if snap.is_some_and(|s| s.procs.iter().any(|p| !i.path.is_empty() && p.st.path.eq_ignore_ascii_case(&i.path))) { "Running" } else { "" }.into(),
+            9 => if i.disabled_time > 0 { short_date(&local_time(i.disabled_time)) } else { String::new() }.into(),
+            _ => i.command.clone().into(),
+        }
+    }
+
+    // ---- commands -------------------------------------------------------------------
+    pub fn target(&self) -> Option<Target> {
+        let s = self.snap.as_ref()?;
+        let l = self.list()?;
+        let key = *l.sel.last()?;
+        let r = *l.rows.iter().find(|r| r.key == key)?;
+        let of = |p: &Proc| Target { pids: vec![p.pid], pid: p.pid, name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, kind: 1 };
+        match self.page {
+            Page::Processes | Page::Users => {
+                let gi = if self.page == Page::Users {
+                    if r.sub >> 30 != 1 {
+                        return None;
+                    }
+                    (r.sub & 0x3fff_ffff) as usize
+                } else {
+                    r.idx as usize
+                };
+                let g = self.model.groups.get(gi)?;
+                let sub = (r.sub & 0x3fff_ffff) as usize;
+                let m = s.procs.get(g.main)?;
+                if m.pseudo() {
+                    return None;
+                }
+                if self.page == Page::Processes && r.sub >> 30 == 1 {
+                    return s.procs.get(sub).map(|p| Target { kind: g.kind, ..of(p) });
+                }
+                let mut t = of(m);
+                t.kind = g.kind;
+                t.name = g.title.rsplit_once(" (").filter(|x| x.1.trim_end_matches(')').bytes().all(|b| b.is_ascii_digit())).map_or(g.title.as_str(), |x| x.0).to_string();
+                t.eco = g.eco;
+                t.pids = g.procs.iter().rev().filter_map(|&i| s.procs.get(i)).map(|p| p.pid).collect();
+                t.hwnd = g.wins.first().map(|w| w.hwnd);
+                if self.page == Page::Processes && r.sub >> 30 == 2 {
+                    t.hwnd = g.wins.get(sub).map(|w| w.hwnd);
+                    t.name = g.wins.get(sub).map(|w| w.title.clone()).unwrap_or_default();
+                    t.win_only = true;
+                }
+                Some(t)
+            }
+            Page::Details => {
+                let p = s.procs.get(r.idx as usize).filter(|p| !p.pseudo())?;
+                let mut t = of(p);
+                t.name = p.st.image.clone();
+                t.pids = l.sel.iter().filter_map(|k| l.rows.iter().find(|r| r.key == *k)).filter_map(|r| s.procs.get(r.idx as usize)).filter(|p| !p.pseudo()).map(|p| p.pid).collect();
+                Some(t)
+            }
+            Page::Startup => {
+                let i = self.start.get(r.idx as usize)?;
+                Some(Target { pids: vec![], pid: 0, name: i.name.clone(), image: i.path.rsplit('\\').next().unwrap_or("").into(), path: i.path.clone(), hwnd: None, win_only: false, eco: false, kind: 0 })
+            }
+            Page::Services => {
+                let v = s.services.get(r.idx as usize)?;
+                Some(Target { pids: vec![], pid: v.pid, name: v.name.clone(), image: v.display.clone(), path: String::new(), hwnd: None, win_only: false, eco: false, kind: 0 })
+            }
+            _ => None,
+        }
+    }
+    fn sel_row(&self) -> Option<Row> {
+        let l = self.list()?;
+        let k = *l.sel.last()?;
+        l.rows.iter().find(|r| r.key == k).copied()
+    }
+    fn sel_start(&self) -> Option<&startup::Item> {
+        self.start.get(self.sel_row()?.idx as usize).filter(|_| self.page == Page::Startup)
+    }
+    fn sel_svc(&self) -> Option<&services::Service> {
+        self.snap.as_ref()?.services.get(self.sel_row()?.idx as usize).filter(|_| self.page == Page::Services)
+    }
+    fn sel_user(&self) -> Option<&users::Session> {
+        let r = self.sel_row()?;
+        self.snap.as_ref()?.sessions.get(r.idx as usize).filter(|_| self.page == Page::Users && r.sub == 0)
+    }
+    fn buttons(&self) -> (Vec<Button>, Vec<MI>) {
+        let b = |glyph, label, cmd, tip, on| Button { glyph, label, cmd, tip, on };
+        let mut v = vec![b("\u{EFDA}", "Run new task", Cmd::RunTask, "Create a new task", true)];
+        let mut m: Vec<MI> = Vec::new();
+        let t = self.target();
+        let end = |t: &Option<Target>| {
+            if t.as_ref().is_some_and(|t| t.image.eq_ignore_ascii_case("explorer.exe") && !t.win_only) {
+                b("\u{E777}", "Restart task", Cmd::Restart, "Restart the selected process", true)
+            } else {
+                b("\u{E733}", "End task", Cmd::EndTask, "Terminate the selected process", t.is_some())
+            }
+        };
+        match self.page {
+            Page::Processes => {
+                let any = self.snap.is_some();
+                v.push(end(&t));
+                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && t.kind != 2)));
+                m.extend([
+                    MI::sub("&View", vec![MI::check("&Group by type", Cmd::Group, self.st.group != 0), MI::item("&Expand all", Cmd::ExpandAll, any), MI::item("&Collapse all", Cmd::CollapseAll, any)]),
+                ]);
+            }
+            Page::Performance => m.extend([
+                MI::item("&Copy\tCtrl+C", Cmd::Copy, true),
+                MI::Sep,
+                MI::item("&Resource Monitor", Cmd::ResMon, true),
+            ]),
+            Page::AppHistory => {
+                v.push(b("\u{E8A7}", "Open app", Cmd::OpenApp, "Open the selected app", self.sel_row().is_some()));
+            }
+            Page::Startup => {
+                let i = self.sel_start();
+                v.push(b("\u{F78C}", "Enable", Cmd::Enable, "Enable the selected app to run on startup", i.is_some_and(|i| !i.enabled)));
+                v.push(b("\u{E733}", "Disable", Cmd::Disable, "Disable the selected app from running at startup", i.is_some_and(|i| i.enabled)));
+                v.push(b("\u{E679}", "Properties", Cmd::Props, "Open properties dialog for the selected app", i.is_some()));
+                m.extend([MI::item("Open file &location", Cmd::OpenLoc, i.is_some()), MI::item("Search o&nline", Cmd::Search, i.is_some())]);
+            }
+            Page::Users => {
+                v.push(b("\u{F69B}", "Disconnect", Cmd::Disconnect, "Log off the selected user", self.sel_user().is_some()));
+                v.push(b("\u{E716}", "Manage user accounts", Cmd::ManageUsers, "Open the Settings page to manage user accounts", true));
+            }
+            Page::Details => {
+                v.push(end(&t));
+                v.push(b("\u{E679}", "Properties", Cmd::Props, "Open properties dialog for the selected process", t.as_ref().is_some_and(|t| !t.path.is_empty())));
+            }
+            Page::Services => {
+                let x = self.sel_svc();
+                v.push(b("\u{E768}", "Start", Cmd::SvcStart, "Start the selected service", x.is_some_and(|x| x.state == 1)));
+                v.push(b("\u{E71A}", "Stop", Cmd::SvcStop, "Stop the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
+                v.push(b("\u{E777}", "Restart", Cmd::SvcRestart, "Restart the selected service", x.is_some_and(|x| x.state == 4 && x.accepts & 1 != 0)));
+                m.extend([
+                    MI::item("&Open Services", Cmd::OpenServices, true),
+                    MI::item("Go to &details", Cmd::GoDetails, x.is_some_and(|x| x.pid != 0)),
+                    MI::item("Search o&nline", Cmd::Search, x.is_some()),
+                ]);
+            }
+            Page::Settings => v.clear(),
+        }
+        (v, m)
+    }
+    fn sync_commands(&mut self) {
+        let old: Vec<(Id, bool)> = self.wid.iter().map(|w| (w.id, w.on)).collect();
+        self.layout();
+        if old.iter().ne(self.wid.iter().map(|w| (w.id, w.on)).collect::<Vec<_>>().iter()) {
+            let c = self.content();
+            self.inv_rect(Rect::new(c.x, c.y, c.w, self.d(51)));
+        }
+    }
+
+    // ---- layout -----------------------------------------------------------------------
+    pub fn layout(&mut self) {
+        let mut w: Vec<Widget> = Vec::with_capacity(32);
+        self.overflow.clear();
+        let body = self.body();
+        let band = self.band();
+        let s = self.s;
+        if self.chrome() {
+            let nw = self.nav_w() - self.d(10);
+            w.push(Widget { r: Rect::new(self.d(5), self.d(58), self.d(40), self.d(36)), id: Id::Burger, on: true, tip: if self.st.nav_open != 0 { "Close Navigation" } else { "Open Navigation" } });
+            let tips = self.st.nav_open == 0;
+            for (i, p) in PAGES.iter().enumerate() {
+                w.push(Widget { r: Rect::new(self.d(5), self.d(98 + 40 * i as i32), nw, self.d(36)), id: Id::Nav(*p), on: true, tip: if tips { p.title() } else { "" } });
+            }
+            let mut y = self.h - self.d(43);
+            w.push(Widget { r: Rect::new(self.d(5), y, nw, self.d(36)), id: Id::Nav(Page::Settings), on: true, tip: if tips { "Settings" } else { "" } });
+            if !self.elevated {
+                y -= self.d(40);
+                if y > self.d(98 + 40 * 7) {
+                    w.push(Widget { r: Rect::new(self.d(5), y, nw, self.d(36)), id: Id::Admin, on: true, tip: "Run as administrator" });
+                }
+            }
+            let sr = self.search_rect();
+            w.push(Widget { r: sr, id: Id::Search, on: true, tip: "" });
+            w.push(Widget { r: Rect::new(sr.x, sr.y, self.d(40), sr.h), id: Id::SearchGo, on: true, tip: "Search" });
+            if !self.search.text.is_empty() {
+                w.push(Widget { r: Rect::new(sr.r() - self.d(36), sr.y + self.d(4), self.d(30), self.d(24)), id: Id::SearchClear, on: true, tip: "Clear" });
+            }
+            // Command bar, right aligned; what does not fit goes into "...".
+            let c = self.content();
+            let (btns, menu) = self.buttons();
+            let title_w = self.tx.width(self.page.title(), font::X14S) as i32 + self.d(40);
+            let widths: Vec<i32> = btns.iter().map(|b| self.d(49) + self.tx.width(b.label, font::X12).ceil() as i32).collect();
+            let sep = self.d(4);
+            let mut n = btns.len();
+            let more_w = self.d(45);
+            let avail = c.w - title_w - self.d(5);
+            let mut more = !menu.is_empty();
+            let need = |n: usize, more: bool| widths[..n].iter().sum::<i32>() + if n > 1 { sep } else { 0 } + if more { more_w } else { 0 };
+            while n > 0 && need(n, more) > avail {
+                n -= 1;
+                more = true;
+            }
+            let mut x = c.r() - self.d(5) - need(n, more);
+            for (i, b) in btns.iter().enumerate() {
+                if i < n {
+                    w.push(Widget { r: Rect::new(x, c.y + self.d(4), widths[i], self.d(41)), id: Id::Cmd(b.cmd), on: b.on, tip: b.tip });
+                    x += widths[i] + if i == 0 { sep } else { 0 };
+                } else {
+                    self.overflow.push(b.cmd);
+                }
+            }
+            if more {
+                w.push(Widget { r: Rect::new(x, c.y + self.d(4), more_w, self.d(41)), id: Id::More, on: true, tip: "See more" });
+            }
+            if self.page == Page::AppHistory {
+                let tw = self.tx.width("Delete usage history", font::UI).ceil() as i32;
+                w.push(Widget { r: Rect::new(body.x + self.d(16), body.y + self.d(29), tw, self.d(18)), id: Id::ClearHistory, on: true, tip: "" });
+            }
+        }
+        if let Some(t) = Self::tab(self.page) {
+            self.lists[t as usize].place(Rect::new(body.x, body.y + band, body.w, body.h - band), s);
+            if self.lists[t as usize].rows.is_empty() && !self.search.text.is_empty() {
+                let bw = self.d(96);
+                w.push(Widget { r: Rect::new(body.x + (body.w - bw) / 2, body.y + band + self.d(190), bw, self.d(32)), id: Id::ResetFilter, on: true, tip: "" });
+            }
+        }
+        self.wid = w;
+        if self.page == Page::Settings {
+            self.layout_settings();
+        }
+        let win = Rect::new(0, 0, self.w, self.h);
+        if let Some(dl) = &mut self.dlg {
+            dl.layout(&mut self.tx, win, s);
+        }
+    }
+
+    fn set_cards(&self) -> Vec<(&'static str, Vec<(u8, &'static str, &'static str, &'static str, Vec<(u8, &'static str)>)>)> {
+        // (section, [(card, glyph, title, description, checkboxes)])
+        vec![
+            ("Appearance", vec![(0, "\u{E790}", "App theme", "Select which app theme to display", vec![])]),
+            (
+                "General",
+                vec![
+                    (1, "\u{EB3B}", "Default start page", "Specify which page is visible when launching Task Manager", vec![]),
+                    (2, "\u{EC49}", "Real time update speed", "Choose how often to update the system resource usage report", vec![]),
+                    (3, "\u{EE40}", "Window management", "Specify default Task Manager window behavior", vec![(0, "Always on top"), (1, "Minimize on use"), (2, "Hide when minimized")]),
+                    (4, "\u{E71D}", "Other options", "Show full account name, show history for all processes, confirmation dialog settings", vec![(3, "Show full account name"), (4, "Show history for all processes"), (5, "Ask me before applying Efficiency mode")]),
+                ],
+            ),
+            ("Advanced", vec![(5, "\u{EEA0}", "Live kernel memory dump options", "Abort if insufficient memory, capture Hypervisor pages, include nonessential pages, capture user pages", vec![(6, "Abort if insufficient memory"), (7, "Capture Hypervisor pages"), (8, "Include nonessential pages"), (9, "Capture user pages")])]),
+            ("Reset settings", vec![(6, "", "Reset all settings to default", "", vec![])]),
+            ("Feedback", vec![(7, "", "Send feedback", "", vec![])]),
+        ]
+    }
+    fn check_val(&mut self, i: u8) -> &mut u32 {
+        let s = &mut self.st;
+        match i {
+            0 => &mut s.on_top, 1 => &mut s.min_on_use, 2 => &mut s.hide_min, 3 => &mut s.full_name, 4 => &mut s.all_history, 5 => &mut s.ask_eco, 6 => &mut s.dump_abort, 7 => &mut s.dump_hv, 8 => &mut s.dump_noness, _ => &mut s.dump_user,
+        }
+    }
+    fn card_open(&self, id: u8) -> bool {
+        match id { 3 => self.cards[0], 4 => self.cards[1], 5 => self.cards[2], _ => false }
+    }
+    fn layout_settings(&mut self) {
+        let b = self.body();
+        let cw = (b.w - self.d(48)).min(self.d(1250));
+        let x = b.x + self.d(24);
+        let mut y = b.y + self.d(6) - self.set_scroll;
+        let y0 = y;
+        let clip = |r: Rect| r.inter(&b);
+        for (_, cards) in self.set_cards() {
+            y += self.d(30);
+            for (id, _, _, _, checks) in cards {
+                let r = Rect::new(x, y, cw, self.d(69));
+                match id {
+                    0..=2 => {
+                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16 + 150), r.y + self.d(18), self.d(150), self.d(32))), id: Id::Combo(id), on: true, tip: "" });
+                    }
+                    6 | 7 => {
+                        let bw = self.d(if id == 6 { 90 } else { 130 });
+                        self.wid.push(Widget { r: clip(Rect::new(r.r() - self.d(16) - bw, r.y + self.d(18), bw, self.d(32))), id: Id::Cmd(if id == 6 { Cmd::Reset } else { Cmd::Feedback }), on: true, tip: "" });
+                    }
+                    _ => self.wid.push(Widget { r: clip(r), id: Id::Card(id), on: true, tip: "" }),
+                }
+                y += self.d(69);
+                if self.card_open(id) {
+                    for (ci, _) in &checks {
+                        self.wid.push(Widget { r: clip(Rect::new(x + self.d(56), y, cw - self.d(72), self.d(48))), id: Id::SetCheck(*ci), on: true, tip: "" });
+                        y += self.d(48);
+                    }
+                }
+                y += self.d(4);
+            }
+            y += self.d(14);
+        }
+        self.set_h = y - y0 + self.d(83);
+        let max = (self.set_h - b.h).max(0);
+        if self.set_scroll > max {
+            self.set_scroll = max;
+        }
+    }
+
+    // ---- painting -----------------------------------------------------------------------
+    pub fn paint(&mut self, hdc: HDC, dirty: Rect) {
+        // A band buffer keeps memory flat no matter how large the window is.
+        let bh = self.h.min((3 << 18) / self.w.max(1)).max(64);
+        let need = self.bufdc.is_none_or(|b| b.3 < self.w || b.4 < bh || b.3 > self.w + 256 || b.4 > bh * 2 + 64);
+        if need {
+            self.free_buf();
+            unsafe {
+                let mut bi = BITMAPINFO::default();
+                bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: self.w, biHeight: -bh, biPlanes: 1, biBitCount: 32, ..Default::default() };
+                let mut p = std::ptr::null_mut();
+                let dc = CreateCompatibleDC(Some(hdc));
+                let Ok(bm) = CreateDIBSection(Some(hdc), &bi, DIB_RGB_COLORS, &mut p, None, 0) else { return };
+                SelectObject(dc, bm.into());
+                self.bufdc = Some((dc, bm, p as *mut u32, self.w, bh));
+            }
+        }
+        let Some((dc, _, p, bw, bh)) = self.bufdc else { return };
+        let mut y = dirty.y;
+        while y < dirty.b() {
+            let h = bh.min(dirty.b() - y);
+            let clip = Rect::new(dirty.x, y, dirty.w, h);
+            let mut cv = Canvas { buf: p, w: bw, h: bh, oy: y, clip };
+            self.draw(&mut cv);
+            unsafe {
+                let _ = GdiFlush();
+                let _ = BitBlt(hdc, clip.x, y, clip.w, h, Some(dc), clip.x, 0, SRCCOPY);
+            }
+            y += h;
+        }
+        self.tx.trim();
+    }
+    pub fn free_buf(&mut self) {
+        if let Some((dc, bm, ..)) = self.bufdc.take() {
+            unsafe {
+                let _ = DeleteDC(dc);
+                let _ = DeleteObject(bm.into());
+            }
+        }
+        self.buf = Vec::new();
+    }
+    /// Off-screen render used for README images and layout checks.
+    pub fn render(&mut self) -> Vec<u32> {
+        let mut b = vec![0u32; (self.w * self.h) as usize];
+        let mut cv = Canvas { buf: b.as_mut_ptr(), w: self.w, h: self.h, oy: 0, clip: Rect::new(0, 0, self.w, self.h) };
+        let m = std::mem::replace(&mut self.th.mica, false);
+        self.draw(&mut cv);
+        self.th.mica = m;
+        b
+    }
+
+    pub fn draw(&mut self, cv: &mut Canvas) {
+        let win_h = self.hwnd;
+        let icons = self.eng.clone();
+        let icons = icons.icons.lock().unwrap();
+        let th = self.th.clone();
+        let win = Rect::new(0, 0, self.w, self.h);
+        cv.set(win, if th.mica { Color::CLEAR } else { th.base });
+        if !th.mica && !win_h.is_invalid() && self.chrome() {
+            // DWM paints the caption buttons underneath us.
+            cv.set(Rect::new(self.w - self.d(146), 0, self.d(146), self.d(32)), Color::CLEAR);
+        }
+        // Split borrows: text engine and theme move into the context.
+        let tx: *mut Text = &mut self.tx;
+        // SAFETY: nothing called below touches self.tx through self.
+        let mut cx = Cx { cv, tx: unsafe { &mut *tx }, th: &th, s: self.s, icons: &icons, ipx: self.icon_px };
+        let cx = &mut cx;
+        if self.chrome() {
+            self.draw_title(cx);
+            self.draw_nav(cx);
+            self.draw_header(cx);
+        }
+        let b = self.body();
+        if cx.cv.visible(b) {
+            let clip = b;
+            cx.cv.with_clip(clip, |cv| {
+                let mut c2 = Cx { cv, tx: cx.tx, th: &th, s: cx.s, icons: &icons, ipx: cx.ipx };
+                self.draw_body(&mut c2, b);
+            });
+        }
+        if let Some(d) = &mut self.dlg {
+            d.paint(cx, win);
+        }
+    }
+    fn draw_title(&mut self, cx: &mut Cx) {
+        let th = cx.th;
+        if let Some(p) = &self.app_icon {
+            cx.cv.image(cx.d(19), cx.d(16), cx.ipx, cx.ipx, p, 1.0);
+        }
+        let col = if self.active { th.text } else { th.text.alpha(0.55) };
+        let sr = self.search_rect();
+        cx.tx.draw(cx.cv, Rect::new(cx.d(57), 0, (sr.x - cx.d(60)).max(0), cx.d(54)), "Task Manager", font::X12, col, Al::L);
+        let hot = matches!(self.hot, Id::Search | Id::SearchGo | Id::SearchClear);
+        let rad = 4.0 * cx.s;
+        if self.search.focus {
+            dialog::input_box(cx, sr, true, false);
+        } else {
+            cx.cv.round(sr, rad, if hot { th.ctl_hover } else { th.ctl });
+            cx.cv.round_stroke(sr, rad, cx.s, th.ctl_line.alpha(0.4));
+        }
+        cx.tx.draw(cx.cv, Rect::new(sr.x + cx.d(13), sr.y, cx.d(16), sr.h), "\u{E721}", font::I12, th.text, Al::C);
+        let clear = !self.search.text.is_empty();
+        let tr = Rect::new(sr.x + cx.d(47), sr.y, sr.w - cx.d(if clear { 47 + 40 } else { 47 + 8 }), sr.h);
+        if tr.w > 20 {
+            self.search.paint(cx, tr, font::X14, "Type a name, publisher, or PID to search", th.dim);
+        }
+        if clear {
+            let r = Rect::new(sr.r() - cx.d(36), sr.y + cx.d(4), cx.d(30), cx.d(24));
+            if self.hot == Id::SearchClear {
+                cx.cv.round(r, rad, th.nav_hover);
+            }
+            cx.tx.draw(cx.cv, r, "\u{E711}", font::I10, th.dim, Al::C);
+        }
+    }
+    fn draw_nav(&mut self, cx: &mut Cx) {
+        let th = cx.th;
+        let open = self.st.nav_open != 0;
+        for w in &self.wid {
+            let (glyph, label, sel) = match w.id {
+                Id::Burger => ("\u{E700}", "", false),
+                Id::Nav(p) => (
+                    match p {
+                        Page::Processes => "\u{ECAA}",
+                        Page::Performance => "\u{E9D9}",
+                        Page::AppHistory => "\u{E81C}",
+                        Page::Startup => "\u{EC4A}",
+                        Page::Users => "\u{E716}",
+                        Page::Details => "\u{E8FD}",
+                        Page::Services => "\u{EA86}",
+                        Page::Settings => "\u{E713}",
+                    },
+                    p.title(),
+                    self.page == p,
+                ),
+                Id::Admin => ("\u{E7EF}", "Run as administrator", false),
+                _ => continue,
+            };
+            if !cx.cv.visible(w.r) {
+                continue;
+            }
+            let hot = self.hot == w.id;
+            if sel || hot {
+                cx.cv.round(w.r, 4.0 * cx.s, if sel && hot { th.ctl_hover } else { th.nav_sel });
+            }
+            if sel {
+                let h = cx.d(16);
+                cx.cv.round(Rect::new(w.r.x, w.r.y + (w.r.h - h) / 2, cx.d(3), h), 1.5 * cx.s, th.accent);
+            }
+            let g = Rect::new(w.r.x, w.r.y, cx.d(40), w.r.h);
+            match w.id {
+                // The animated hamburger rests on slightly tighter bars than its font glyph.
+                Id::Burger => {
+                    let t = cx.d(1).max(1);
+                    for (y, a) in [(13, 0.88), (17, 0.35), (18, 0.65), (22, 0.88)] {
+                        cx.cv.fill(Rect::new(g.x + cx.d(12), g.y + cx.d(y), cx.d(16), t), th.text.alpha(a));
+                    }
+                }
+                Id::Nav(Page::Settings) => cx.tx.draw(cx.cv, g, glyph, font::I15, th.text.alpha(0.95), Al::C),
+                _ => cx.tx.draw(cx.cv, g, glyph, font::I16, th.text, Al::C),
+            }
+            if open && !label.is_empty() {
+                cx.tx.draw(cx.cv, Rect::new(w.r.x + cx.d(44), w.r.y, w.r.w - cx.d(48), w.r.h), label, font::X14, th.text, Al::L);
+            }
+        }
+    }
+    fn draw_header(&mut self, cx: &mut Cx) {
+        let th = cx.th;
+        let c = self.content();
+        let hr = Rect::new(c.x, c.y, c.w, cx.d(50));
+        if !cx.cv.visible(hr) {
+            return;
+        }
+        cx.cv.round4(hr, [8.0 * cx.s, 0.0, 0.0, 0.0], th.bg);
+        let settings = self.page == Page::Settings;
+        cx.tx.draw(cx.cv, Rect::new(c.x + cx.d(if settings { 24 } else { 16 }), c.y, c.w, cx.d(50)), self.page.title(), font::X14S, th.text, Al::L);
+        let l = cx.d(1).max(1);
+        cx.cv.fill(Rect::new(c.x, c.y + cx.d(49), c.w, l), th.line);
+        let (btns, _) = self.buttons();
+        for w in &self.wid {
+            let r = w.r;
+            let hot = self.hot == w.id && w.on;
+            match w.id {
+                Id::Cmd(cmd) if !settings => {
+                    let Some(b) = btns.iter().find(|b| b.cmd == cmd) else { continue };
+                    if hot {
+                        cx.cv.round(r, 4.0 * cx.s, if self.down == w.id { th.nav_hover.alpha(0.6) } else { th.nav_hover });
+                    }
+                    let col = if w.on { th.text } else { th.disabled };
+                    cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(12), r.y, cx.d(16), r.h), b.glyph, font::I16, col, Al::C);
+                    cx.tx.draw(cx.cv, Rect::new(r.x + cx.d(36), r.y, r.w, r.h), b.label, font::X12, col, Al::L);
+                    if cmd == Cmd::RunTask && btns.len() > 1 {
+                        cx.cv.fill(Rect::new(r.r() + cx.d(2), c.y + cx.d(9), l, cx.d(31)), th.line);
+                    }
+                }
+                Id::More => {
+                    if hot {
+                        cx.cv.round(r, 4.0 * cx.s, th.nav_hover);
+                    }
+                    cx.tx.draw(cx.cv, r, "\u{E712}", font::I16, th.text, Al::C);
+                }
+                _ => {}
+            }
+        }
+    }
+    fn draw_body(&mut self, cx: &mut Cx, b: Rect) {
+        let th = cx.th;
+        match self.page {
+            Page::Performance => {
+                if let Some(s) = &self.snap {
+                    self.perf.paint(cx, b, &s.perf, &self.st);
+                } else {
+                    cx.cv.fill(b, th.bg);
+                }
+                return;
+            }
+            Page::Settings => return self.draw_settings(cx, b),
+            _ => {}
+        }
+        let band = self.band();
+        if band > 0 {
+            cx.cv.fill(Rect::new(b.x, b.y, b.w, band), th.bg);
+            if self.page == Page::Startup {
+                if let Some(v) = self.bios {
+                    let t = format!("{v:.1} seconds");
+                    let w = cx.tx.width(&t, font::UI).ceil() as i32;
+                    let r = Rect::new(b.x, b.y, b.w - cx.d(20), band);
+                    cx.tx.draw(cx.cv, r, &t, font::UI, th.text, Al::R);
+                    cx.tx.draw(cx.cv, r.inset(0, 0, w, 0), "Last BIOS time:  ", font::UI, th.label, Al::R);
+                }
+            } else {
+                let since = (self.st.hist_since_hi as u64) << 32 | self.st.hist_since_lo as u64;
+                let t = history::since(since as i64);
+                let msg = match self.hist_state {
+                    1 => "Reading usage history...".to_string(),
+                    _ => format!("Resource usage since {} for current user account.", short_date(&local_time(t))),
+                };
+                cx.tx.draw(cx.cv, Rect::new(b.x + cx.d(16), b.y + cx.d(9), b.w, cx.d(18)), &msg, font::UI, th.text, Al::L);
+                let hot = self.hot == Id::ClearHistory;
+                cx.tx.draw(cx.cv, Rect::new(b.x + cx.d(16), b.y + cx.d(29), b.w, cx.d(18)), "Delete usage history", font::UI, if hot { th.accent.alpha(0.8) } else { th.accent }, Al::L);
+            }
+        }
+        let Some(t) = Self::tab(self.page) else { return };
+        let App { lists, snap, model, st, start, hist, svc_icon, user_icon, .. } = self;
+        let l = &mut lists[t as usize];
+        let sn = snap.as_deref();
+        let perf = sn.map(|s| &s.perf);
+        let rates = sn.is_some_and(|s| s.rates);
+        let mut tot = |id: u16| perf.map_or((String::new(), 0), |p| totals(id, p, rates));
+        let mut cell = |r: &Row, id: u16| -> Cell {
+            match (t, sn) {
+                (Tab::Start, _) => start.get(r.idx as usize).map_or(Cell::default(), |i| Self::start_cell(i, id, sn)),
+                (Tab::Hist, _) => hist.get(r.idx as usize).map_or(Cell::default(), |i| i.cell(id)),
+                (Tab::Proc, Some(s)) => model.cell(r, id, s, st, cx_th(&th)),
+                (Tab::Users, Some(s)) => user_cell(s, model, r, id, st, cx_th(&th), Some(*user_icon)),
+                (Tab::Det, Some(s)) => s.procs.get(r.idx as usize).map_or(Cell::default(), |p| detail_cell(p, id, s, st)),
+                (Tab::Svc, Some(s)) => service_cell(s, r, id, Some(*svc_icon)),
+                _ => Cell::default(),
+            }
+        };
+        l.paint(cx, &mut tot, &mut cell);
+        if l.rows.is_empty() {
+            let lr = l.rect;
+            let sc = cx.s;
+            let d = move |v: i32| (v as f32 * sc).round() as i32;
+            let r = |y: i32, h: i32| Rect::new(lr.x + d(20), lr.y + d(y), lr.w - d(40), d(h));
+            if !self.search.text.is_empty() {
+                cx.tx.draw(cx.cv, r(110, 28), "No filter results", font::X20S, th.text, Al::C);
+                cx.tx.draw(cx.cv, r(146, 20), "Try typing in a different name, publisher, or PID to filter.", font::X14, th.dim, Al::C);
+                if let Some(w) = self.wid.iter().find(|w| w.id == Id::ResetFilter) {
+                    dialog::button(cx, w.r, "Reset filter", false, true, self.hot == w.id, self.down == w.id, false);
+                }
+            } else if self.page == Page::Startup && !self.start.is_empty() || self.page == Page::AppHistory && self.hist_state == 2 {
+                cx.tx.draw(cx.cv, r(60, 20), if self.page == Page::Startup { "There are no startup items to display" } else { "No data available" }, font::UI, th.label, Al::C);
+            }
+        }
+    }
+    fn draw_settings(&mut self, cx: &mut Cx, b: Rect) {
+        let th = cx.th;
+        cx.cv.fill(b, th.bg);
+        let cw = (b.w - cx.d(48)).min(cx.d(1250));
+        let x = b.x + cx.d(24);
+        let mut y = b.y + cx.d(6) - self.set_scroll;
+        let rad = 4.0 * cx.s;
+        for (sec, cards) in self.set_cards() {
+            cx.tx.draw(cx.cv, Rect::new(x, y, cw, cx.d(28)), sec, font::X14S, th.text, Al::L);
+            y += cx.d(30);
+            for (id, glyph, title, desc, checks) in cards {
+                let open = self.card_open(id);
+                let full = cx.d(69) + if open { checks.len() as i32 * cx.d(48) } else { 0 };
+                let r = Rect::new(x, y, cw, cx.d(69));
+                let all = Rect::new(x, y, cw, full);
+                let hot = self.hot == Id::Card(id);
+                cx.cv.round(all, rad, th.card);
+                if hot {
+                    cx.cv.round(r, rad, th.card);
+                }
+                cx.cv.round_stroke(all, rad, cx.s, if th.dark { Color::rgb(0x101010) } else { th.card_line });
+                let mut tx = r.x + cx.d(16);
+                if !glyph.is_empty() {
+                    cx.tx.draw(cx.cv, Rect::new(tx, r.y, cx.d(20), r.h), glyph, font::I20, th.text, Al::C);
+                    tx += cx.d(40);
+                }
+                let tw = r.r() - tx - cx.d(190);
+                if desc.is_empty() {
+                    cx.tx.draw(cx.cv, Rect::new(tx, r.y, tw, r.h), title, font::X14, th.text, Al::L);
+                } else {
+                    cx.tx.draw(cx.cv, Rect::new(tx, r.y + cx.d(15), tw, cx.d(20)), title, font::X14, th.text, Al::L);
+                    let dw = if checks.is_empty() { tw } else { tw + cx.d(130) };
+                    cx.tx.draw(cx.cv, Rect::new(tx, r.y + cx.d(36), dw, cx.d(16)), desc, font::X12, th.dim, Al::L);
+                }
+                match id {
+                    0..=2 => {
+                        let q = Rect::new(r.r() - cx.d(166), r.y + cx.d(18), cx.d(150), cx.d(32));
+                        let v = match id {
+                            0 => ["Use system setting", "Light", "Dark"][self.st.theme.min(2) as usize],
+                            1 => PAGES[self.st.start_page.min(6) as usize].title(),
+                            _ => ["High", "Normal", "Low", "Paused"][self.st.speed.min(3) as usize],
+                        };
+                        cx.cv.round(q, rad, if self.hot == Id::Combo(id) { th.ctl_hover } else { th.ctl });
+                        cx.cv.round_stroke(q, rad, cx.s, th.ctl_line);
+                        cx.tx.draw(cx.cv, q.inset(cx.d(11), 0, cx.d(30), 0), v, font::X14, th.text, Al::L);
+                        cx.tx.draw(cx.cv, Rect::new(q.r() - cx.d(28), q.y, cx.d(20), q.h), "\u{E70D}", font::I10, th.dim, Al::C);
+                    }
+                    6 | 7 => {
+                        let bw = cx.d(if id == 6 { 90 } else { 130 });
+                        let q = Rect::new(r.r() - cx.d(16) - bw, r.y + cx.d(18), bw, cx.d(32));
+                        let i = Id::Cmd(if id == 6 { Cmd::Reset } else { Cmd::Feedback });
+                        dialog::button(cx, q, if id == 6 { "Reset" } else { "Give feedback" }, false, true, self.hot == i, self.down == i, false);
+                    }
+                    _ => {
+                        cx.tx.draw(cx.cv, Rect::new(r.r() - cx.d(44), r.y, cx.d(32), r.h), if open { "\u{E70E}" } else { "\u{E70D}" }, font::I12, th.text, Al::C);
+                    }
+                }
+                y += cx.d(69);
+                if open {
+                    for (ci, label) in checks {
+                        cx.cv.fill(Rect::new(x + 1, y, cw - 2, cx.d(1)), if th.dark { Color::rgb(0x101010) } else { th.card_line });
+                        let v = *self.check_val(ci) != 0;
+                        dialog::checkbox(cx, Rect::new(x + cx.d(56), y, cw - cx.d(72), cx.d(48)), label, v, self.hot == Id::SetCheck(ci), true);
+                        y += cx.d(48);
+                    }
+                }
+                y += cx.d(4);
+            }
+            y += cx.d(14);
+        }
+        if let Some(t) = self.set_thumb() {
+            bar_thumb(cx, t, false, matches!(self.drag, Drag::SetBar(_)));
+        }
+    }
+    fn set_thumb(&self) -> Option<Rect> {
+        let b = self.body();
+        if self.set_h <= b.h || b.h <= 0 {
+            return None;
+        }
+        let h = (b.h * b.h / self.set_h).max(self.d(30));
+        Some(Rect::new(b.r() - self.d(14), b.y + (b.h - h) * self.set_scroll / (self.set_h - b.h), self.d(12), h))
+    }
+
+    // ---- input ----------------------------------------------------------------------------
+    fn widget_at(&self, x: i32, y: i32) -> Option<&Widget> {
+        self.wid.iter().rev().find(|w| w.r.has(x, y))
+    }
+    /// Is this point part of the draggable caption?
+    pub fn caption(&self, x: i32, y: i32) -> u32 {
+        if !self.chrome() {
+            return if y < self.d(24) && self.perf.hit(x, y) == PHit::Pane { HTCAPTION } else { HTCLIENT };
+        }
+        if y < self.d(TOP) && self.dlg.is_none() {
+            if x < self.d(45) && y > self.d(8) {
+                return HTSYSMENU;
+            }
+            if !self.search_rect().has(x, y) {
+                return HTCAPTION;
+            }
+        }
+        HTCLIENT
+    }
+    fn hover_at(&mut self, x: i32, y: i32, paint: bool) {
+        let mut tip = String::new();
+        if let Some(d) = &mut self.dlg {
+            let h = d.hit(x, y, self.s);
+            if h != d.hot {
+                d.hot = h;
+                let r = d.rect;
+                self.inv_rect(r);
+            }
+            self.set_tip(tip);
+            return;
+        }
+        let (id, wt) = self.widget_at(x, y).map_or((Id::None, ""), |w| (w.id, w.tip));
+        tip += wt;
+        if id != self.hot {
+            let old = self.hot;
+            self.hot = id;
+            for w in &self.wid {
+                if w.id == old || w.id == id {
+                    self.inv_rect(w.r.inset(-4, -4, -4, -4));
+                }
+            }
+        }
+        if self.page == Page::Performance {
+            let h = if id == Id::None { self.perf.hit(x, y) } else { PHit::None };
+            if h != self.perf.hover {
+                self.perf.hover = h;
+                if paint {
+                    self.inv_rect(self.body());
+                }
+            }
+            if let Some(t) = self.perf.tip(x, y) {
+                tip = t.into();
+            }
+        }
+        let mut inv = Vec::new();
+        if let Some(l) = self.list_mut() {
+            let h = if id == Id::None { l.hit(x, y) } else { Hit::None };
+            let row = match h { Hit::Row(i, _) | Hit::Expander(i) => Some(i), _ => None };
+            let hc = match h { Hit::Header(c) => Some(c), _ => None };
+            let hb = matches!(h, Hit::VBar | Hit::HBar);
+            if row != l.hover {
+                for r in [row, l.hover].into_iter().flatten().filter(|&r| r < l.rows.len()) {
+                    inv.push(l.row_rect(r));
+                }
+                l.hover = row;
+            }
+            if hc != l.hover_col || hb != l.hover_bar {
+                l.hover_col = hc;
+                l.hover_bar = hb;
+                inv.push(l.rect);
+            }
+            if let Some(c) = hc {
+                tip = l.def(c).tip.into();
+            }
+        }
+        if let (Some(l), Page::Processes) = (self.list(), self.page) {
+            if let Hit::Row(i, c::STATUS) = l.hit(x, y) {
+                let r = l.rows[i];
+                if let Some(g) = self.model.groups.get(r.idx as usize).filter(|_| r.kind == Kind::Item) {
+                    if g.eco && !g.suspended {
+                        tip = if g.procs.len() > 1 { "This process group is in efficiency mode to limit resources used by the process." } else { "This process is in efficiency mode to limit resources used by the process." }.into();
+                    } else if g.suspended {
+                        tip = if g.procs.len() > 1 { "This UWP process group is suspending processes to improve system performance" } else { "This UWP process is suspended to improve system performance" }.into();
+                    }
+                }
+            }
+        }
+        for r in inv {
+            self.inv_rect(r);
+        }
+        self.set_tip(tip);
+    }
+    fn set_tip(&mut self, t: String) {
+        if t != self.tip_text {
+            self.tip_text = t.clone();
+            crate::win::tip(self.hwnd, t);
+        }
+    }
+    pub fn mouse_move(&mut self, x: i32, y: i32) {
+        self.mouse = (x, y);
+        let s = self.s;
+        match self.drag {
+            Drag::Bar(h, off) => {
+                if let Some(l) = self.list_mut() {
+                    l.drag_to(x, y, off, h);
+                    let r = l.rect;
+                    self.inv_rect(r);
+                }
+            }
+            Drag::ColEdge(id, last) => {
+                let dx = x - last;
+                if dx.abs() as f32 >= s {
+                    self.drag = Drag::ColEdge(id, x);
+                    if let Some(l) = self.list_mut() {
+                        l.resize(id, dx);
+                        let r = l.rect;
+                        self.inv_rect(r);
+                    }
+                }
+            }
+            Drag::Header(id, x0) => {
+                let far = (x - x0).abs() > self.d(8);
+                if let Some(l) = self.list_mut() {
+                    if (far || l.drag_col.is_some()) && id != l.defs[0].id {
+                        l.drag_col = Some((id, x));
+                        l.move_col(id, x);
+                        let r = l.rect;
+                        self.inv_rect(r);
+                    }
+                }
+            }
+            Drag::Splitter => {
+                let b = self.body();
+                self.perf.side_w = (((x - b.x) as f32 / s) as i32).clamp(100, ((b.w as f32 / s) as i32 - 300).max(120));
+                self.inv_rect(b);
+            }
+            Drag::PerfBar(y0) => {
+                self.drag = Drag::PerfBar(y);
+                if let Some(sn) = &self.snap {
+                    self.perf.wheel(i32::MAX, (y0 - y) * 2, s, &sn.perf);
+                }
+                self.inv_rect(self.body());
+            }
+            Drag::SetBar(off) => {
+                let b = self.body();
+                if let Some(t) = self.set_thumb() {
+                    self.set_scroll = ((y - off - b.y) as i64 * (self.set_h - b.h) as i64 / (b.h - t.h).max(1) as i64).clamp(0, (self.set_h - b.h) as i64) as i32;
+                    self.layout();
+                    self.inv_rect(b);
+                }
+            }
+            Drag::Search => {
+                let r = self.search_rect();
+                let App { search, tx, .. } = self;
+                search.click(tx, (x - r.x) as f32 - 47.0 * s, font::X14, true);
+                self.inv_rect(r);
+            }
+            Drag::Input(i) => {
+                if let Some(d) = &mut self.dlg {
+                    let r = d.input_rect(i);
+                    d.inputs[i].1.click(&mut self.tx, (x - r.x) as f32 - 11.0 * s, font::X14, true);
+                    self.inv_rect(r);
+                }
+            }
+            Drag::None => self.hover_at(x, y, true),
+        }
+    }
+    pub fn mouse_leave(&mut self) {
+        if self.drag == Drag::None {
+            self.mouse_move(-1, -1);
+        }
+    }
+    pub fn cursor(&self) -> PCWSTR_ {
+        let (x, y) = self.mouse;
+        if self.dlg.as_ref().is_some_and(|d| matches!(d.hit(x, y, self.s), Part::Input(_))) {
+            return IDC_IBEAM;
+        }
+        if self.dlg.is_some() {
+            return IDC_ARROW;
+        }
+        match self.drag {
+            Drag::ColEdge(..) | Drag::Splitter => return IDC_SIZEWE,
+            _ => {}
+        }
+        match self.widget_at(x, y).map(|w| w.id) {
+            Some(Id::Search) => return IDC_IBEAM,
+            Some(Id::ClearHistory) => return IDC_HAND,
+            Some(_) => return IDC_ARROW,
+            None => {}
+        }
+        if self.page == Page::Performance && self.perf.hit(x, y) == PHit::Splitter {
+            return IDC_SIZEWE;
+        }
+        if matches!(self.list().map(|l| l.hit(x, y)), Some(Hit::Edge(_))) {
+            return IDC_SIZEWE;
+        }
+        IDC_ARROW
+    }
+    fn blur(&mut self) {
+        if self.search.focus {
+            self.search.focus = false;
+            self.inv_rect(self.search_rect());
+        }
+    }
+    pub fn mouse_down(&mut self, x: i32, y: i32, double: bool, shift: bool, ctrl: bool) {
+        self.mouse = (x, y);
+        FOCUS.with(|f| f.set(false));
+        let s = self.s;
+        if let Some(d) = &mut self.dlg {
+            let h = d.hit(x, y, s);
+            d.down = h;
+            if let Part::Input(i) = h {
+                let r = d.input_rect(i);
+                d.inputs.iter_mut().enumerate().for_each(|(k, t)| t.1.focus = k == i);
+                d.inputs[i].1.click(&mut self.tx, (x - r.x) as f32 - 11.0 * s, font::X14, shift);
+                self.drag = Drag::Input(i);
+            }
+            let r = d.rect;
+            self.inv_rect(r);
+            return;
+        }
+        let id = self.widget_at(x, y).filter(|w| w.on).map_or(Id::None, |w| w.id);
+        if id == Id::Search {
+            self.search.focus = true;
+            let r = self.search_rect();
+            let App { search, tx, .. } = self;
+            search.click(tx, (x - r.x) as f32 - 47.0 * s, font::X14, shift);
+            if double {
+                self.search.all();
+            }
+            self.drag = Drag::Search;
+            self.inv_rect(r);
+            return;
+        }
+        if self.widget_at(x, y).is_some() {
+            self.down = id;
+            if id != Id::SearchClear && id != Id::SearchGo {
+                self.blur();
+            }
+            self.inv_rect(Rect::new(x - self.d(200), y - self.d(40), self.d(400), self.d(80)));
+            return;
+        }
+        self.blur();
+        if self.page == Page::Settings {
+            if let Some(t) = self.set_thumb().filter(|t| t.has(x, y)) {
+                self.drag = Drag::SetBar(y - t.y);
+            }
+            return;
+        }
+        if self.page == Page::Performance {
+            let Some(sn) = &self.snap else { return };
+            match self.perf.hit(x, y) {
+                PHit::Side(i) => {
+                    if let Some(r) = resources(&sn.perf).get(i) {
+                        self.perf.sel = *r;
+                        self.perf.scroll = 0;
+                    }
+                    if double {
+                        self.perf.summary = if self.perf.summary == 2 { 0 } else { 2 };
+                        self.layout();
+                        self.inv();
+                    }
+                }
+                PHit::Splitter => self.drag = Drag::Splitter,
+                PHit::Bar => self.drag = Drag::PerfBar(y),
+                PHit::Engine(k) => self.engine_menu(k),
+                PHit::Chart | PHit::Pane | PHit::SideBg if double => self.cmd(Cmd::Summary),
+                _ => {}
+            }
+            self.inv_rect(self.body());
+            return;
+        }
+        let multi = self.page == Page::Details;
+        let mut toggle = None;
+        let Some(l) = self.list_mut() else { return };
+        let lr = l.rect;
+        match l.hit(x, y) {
+            Hit::Header(c) => self.drag = Drag::Header(c, x),
+            Hit::Edge(c) if double => self.cmd(Cmd::FitCol(c)),
+            Hit::Edge(c) => self.drag = Drag::ColEdge(c, x),
+            Hit::Expander(i) => toggle = Some(i),
+            Hit::Row(i, _) => {
+                if double && l.rows[i].expand.is_some() {
+                    toggle = Some(i);
+                }
+                l.select(i, ctrl && multi, shift && multi);
+            }
+            Hit::VBar => {
+                if let Some(o) = l.grab(x, y, false) {
+                    self.drag = Drag::Bar(false, o);
+                }
+            }
+            Hit::HBar => {
+                if let Some(o) = l.grab(x, y, true) {
+                    self.drag = Drag::Bar(true, o);
+                }
+            }
+            Hit::Empty => l.sel.clear(),
+            Hit::None => {}
+        }
+        if let Some(i) = toggle {
+            self.toggle_row(i, None);
+        }
+        self.inv_rect(lr);
+        self.sync_commands();
+    }
+    fn toggle_row(&mut self, i: usize, to: Option<bool>) {
+        let page = self.page;
+        let Some(r) = self.list().and_then(|l| l.rows.get(i)).copied() else { return };
+        let Some(open) = r.expand else { return };
+        if to == Some(open) {
+            return;
+        }
+        let set = if page == Page::Users { &mut self.open_users } else { &mut self.model.open };
+        if open {
+            set.remove(&r.key);
+        } else {
+            set.insert(r.key);
+        }
+        self.rebuild();
+        self.inv_rect(self.body());
+    }
+    pub fn mouse_up(&mut self, x: i32, y: i32) {
+        let drag = std::mem::replace(&mut self.drag, Drag::None);
+        if let Some(d) = &mut self.dlg {
+            let h = d.hit(x, y, self.s);
+            let was = std::mem::take(&mut d.down);
+            if h == was {
+                match h {
+                    Part::Primary if d.enabled() => return self.close_dialog(true),
+                    Part::Close => return self.close_dialog(false),
+                    p => d.toggle(p),
+                }
+            }
+            let r = d.rect;
+            self.inv_rect(r);
+            return;
+        }
+        match drag {
+            Drag::Header(c, _) => {
+                let Some(l) = self.list_mut() else { return };
+                if l.drag_col.take().is_none() {
+                    if l.sort == c {
+                        l.desc = !l.desc;
+                    } else {
+                        l.sort = c;
+                        l.desc = l.def(c).right && c != 3;
+                    }
+                    l.scroll = 0;
+                    self.rebuild();
+                }
+                self.save_cols();
+                self.inv_rect(self.body());
+            }
+            Drag::ColEdge(..) => self.save_cols(),
+            _ => {}
+        }
+        let id = std::mem::replace(&mut self.down, Id::None);
+        if id != Id::None && self.widget_at(x, y).is_some_and(|w| w.id == id && w.on) {
+            self.click(id);
+        }
+    }
+    pub fn cancel_drag(&mut self) {
+        self.drag = Drag::None;
+        self.down = Id::None;
+        if let Some(l) = self.list_mut() {
+            l.drag_col = None;
+        }
+    }
+    fn save_cols(&mut self) {
+        if let Some((n, v)) = self.list().map(|l| (l.name, l.serialize())) {
+            self.st.set_cols(n, v);
+            self.dirty = true;
+        }
+    }
+    fn click(&mut self, id: Id) {
+        match id {
+            Id::Burger => {
+                self.st.nav_open ^= 1;
+                self.dirty = true;
+                self.layout();
+                self.inv();
+            }
+            Id::Nav(p) => self.go(p),
+            Id::Admin => self.cmd(Cmd::Admin),
+            Id::SearchGo => {
+                self.search.focus = true;
+                self.inv();
+            }
+            Id::SearchClear | Id::ResetFilter => {
+                self.search.clear();
+                self.filter_changed();
+            }
+            Id::Cmd(c) => self.cmd(c),
+            Id::More => self.more_menu(),
+            Id::ClearHistory => self.cmd(Cmd::ClearHistory),
+            Id::Card(i) => {
+                let k = match i { 3 => 0, 4 => 1, _ => 2 };
+                self.cards[k] = !self.cards[k];
+                self.layout();
+                self.inv_rect(self.body());
+            }
+            Id::Combo(i) => self.combo(i),
+            Id::SetCheck(i) => {
+                *self.check_val(i) ^= 1;
+                self.dirty = true;
+                match i {
+                    0 => crate::win::set_topmost(self.hwnd, self.st.on_top != 0),
+                    4 => self.hist_rows(),
+                    _ => {}
+                }
+                self.inv_rect(self.body());
+            }
+            _ => {}
+        }
+    }
+    pub fn filter_changed(&mut self) {
+        if let Some(l) = self.list_mut() {
+            l.scroll = 0;
+        }
+        self.rebuild();
+        self.layout();
+        self.inv();
+    }
+    pub fn wheel(&mut self, x: i32, y: i32, delta: i32, horiz: bool) {
+        let px = (delta as f32 / 120.0 * 84.0 * self.s) as i32;
+        let s = self.s;
+        if let Some(d) = &mut self.dlg {
+            d.wheel(px, s);
+            let r = d.rect;
+            self.inv_rect(r);
+            return;
+        }
+        match self.page {
+            Page::Settings => {
+                self.set_scroll = (self.set_scroll - px).min(self.set_h - self.body().h).max(0);
+                self.layout();
+            }
+            Page::Performance => {
+                if let Some(sn) = &self.snap {
+                    self.perf.wheel(x, px, s, &sn.perf);
+                }
+            }
+            _ => {
+                if let Some(l) = self.list_mut() {
+                    if horiz {
+                        l.hscroll += px;
+                    } else {
+                        l.scroll -= px;
+                    }
+                    l.clamp();
+                }
+            }
+        }
+        self.hover_at(x, y, true);
+        self.inv_rect(self.body());
+    }
+
+    pub fn char(&mut self, ch: char) {
+        if let Some(d) = &mut self.dlg {
+            if let Some(t) = d.inputs.iter_mut().find(|t| t.1.focus) {
+                if !ch.is_control() {
+                    t.1.insert(ch.encode_utf8(&mut [0; 4]));
+                    let r = d.rect;
+                    self.inv_rect(r);
+                }
+            }
+            return;
+        }
+        if ch.is_control() {
+            return;
+        }
+        if self.search.focus {
+            self.search.insert(ch.encode_utf8(&mut [0; 4]));
+            self.filter_changed();
+        } else if self.list().is_some() {
+            // Type-to-select on the first column.
+            let now = unsafe { windows::Win32::System::SystemInformation::GetTickCount64() };
+            if now - self.typed.0 > 1000 {
+                self.typed.1.clear();
+            }
+            self.typed.0 = now;
+            self.typed.1.extend(ch.to_lowercase());
+            let t = self.typed.1.clone();
+            if let Some(i) = self.find_row(&t) {
+                if let Some(l) = self.list_mut() {
+                    l.select(i, false, false);
+                }
+                self.inv_rect(self.body());
+                self.sync_commands();
+            }
+        }
+    }
+    fn row_name(&self, r: &Row) -> String {
+        let s = self.snap.as_deref();
+        match self.page {
+            Page::Startup => self.start.get(r.idx as usize).map(|i| i.name.clone()).unwrap_or_default(),
+            Page::AppHistory => self.hist.get(r.idx as usize).map(|i| i.name.clone()).unwrap_or_default(),
+            Page::Processes => s.map(|s| self.model.cell(r, c::NAME, s, &self.st, &self.th).text.into_owned()).unwrap_or_default(),
+            Page::Users => s.map(|s| user_cell(s, &self.model, r, c::NAME, &self.st, &self.th, None).text.into_owned()).unwrap_or_default(),
+            Page::Details => s.and_then(|s| s.procs.get(r.idx as usize)).map(|p| p.st.image.clone()).unwrap_or_default(),
+            Page::Services => s.and_then(|s| s.services.get(r.idx as usize)).map(|p| p.name.clone()).unwrap_or_default(),
+            _ => String::new(),
+        }
+    }
+    fn find_row(&self, t: &str) -> Option<usize> {
+        let l = self.list()?;
+        let n = l.rows.len();
+        let start = l.focus.and_then(|k| l.row_of(k)).map_or(0, |i| if t.chars().count() == 1 { i + 1 } else { i });
+        (0..n).map(|k| (start + k) % n.max(1)).find(|&i| l.rows[i].kind != Kind::Group && self.row_name(&l.rows[i]).to_lowercase().starts_with(t))
+    }
+    /// Returns true when handled.
+    pub fn key(&mut self, vk: u16, ctrl: bool, shift: bool, alt: bool) -> bool {
+        const TAB: u16 = 9;
+        if let Some(d) = &mut self.dlg {
+            let r = d.rect;
+            if let Some(t) = d.inputs.iter_mut().find(|t| t.1.focus) {
+                if !matches!(vk, 13 | 27 | TAB) {
+                    let e = t.1.key(vk, ctrl, shift);
+                    self.inv_rect(r);
+                    return !matches!(e, Edit::No);
+                }
+            }
+            match vk {
+                13 => {
+                    let ok = d.focus == 0 && d.primary.is_some();
+                    if !ok || d.enabled() {
+                        self.close_dialog(ok);
+                    }
+                }
+                27 => self.close_dialog(false),
+                TAB | 0x25 | 0x27 => {
+                    FOCUS.with(|f| f.set(true));
+                    d.focus ^= 1;
+                    if let Some(i) = d.inputs.iter().position(|t| t.1.focus) {
+                        d.inputs[i].1.focus = false;
+                        if let Some(n) = d.inputs.get_mut(i + 1) {
+                            n.1.focus = true;
+                        }
+                    }
+                }
+                32 if d.check.is_some() => d.toggle(Part::Check),
+                _ => return false,
+            }
+            self.inv_rect(r);
+            return true;
+        }
+        if alt {
+            let c = match vk {
+                0x45 => Cmd::EndTask,
+                0x4E => Cmd::RunTask,
+                0x56 if self.page == Page::Processes => Cmd::Eco,
+                _ => return false,
+            };
+            self.cmd(c);
+            return true;
+        }
+        if ctrl && vk == TAB {
+            let i = PAGES.iter().position(|p| *p == self.page).unwrap_or(0) as i32;
+            self.go(PAGES[(i + if shift { -1 } else { 1 }).rem_euclid(7) as usize]);
+            return true;
+        }
+        if ctrl && (0x31..=0x37).contains(&vk) {
+            self.go(PAGES[(vk - 0x31) as usize]);
+            return true;
+        }
+        if ctrl && vk == 0x46 {
+            self.search.focus = true;
+            self.search.all();
+            self.inv();
+            return true;
+        }
+        if vk == 0x74 {
+            self.cmd(Cmd::Refresh);
+            return true;
+        }
+        if self.search.focus {
+            match vk {
+                27 => {
+                    if self.search.text.is_empty() {
+                        self.blur();
+                    } else {
+                        self.search.clear();
+                        self.filter_changed();
+                    }
+                    return true;
+                }
+                13 | TAB | 0x28 => {
+                    self.blur();
+                    if let Some(l) = self.list_mut() {
+                        l.step(1, false, false);
+                    }
+                    self.sync_commands();
+                    self.inv();
+                    return true;
+                }
+                _ => {}
+            }
+            return match self.search.key(vk, ctrl, shift) {
+                Edit::Changed => {
+                    self.filter_changed();
+                    true
+                }
+                Edit::Moved => {
+                    self.inv_rect(self.search_rect());
+                    true
+                }
+                Edit::No => false,
+            };
+        }
+        if vk == 27 && self.perf.summary != 0 && self.page == Page::Performance {
+            self.perf.summary = 0;
+            self.layout();
+            self.inv();
+            return true;
+        }
+        if self.page == Page::Performance {
+            match vk {
+                0x26 | 0x28 => {
+                    if let Some(s) = &self.snap {
+                        self.perf.step(&s.perf, if vk == 0x28 { 1 } else { -1 });
+                    }
+                    self.inv_rect(self.body());
+                }
+                0x43 if ctrl => self.cmd(Cmd::Copy),
+                0x5D => self.context(None),
+                _ => return false,
+            }
+            return true;
+        }
+        let multi = self.page == Page::Details;
+        let page = self.page;
+        let Some(l) = self.list_mut() else { return false };
+        let pg = l.page_rows();
+        let cur = l.focus.and_then(|k| l.row_of(k));
+        match vk {
+            0x26 => l.step(-1, shift, multi),
+            0x28 => l.step(1, shift, multi),
+            0x21 => l.step(-pg, shift, multi),
+            0x22 => l.step(pg, shift, multi),
+            0x24 => l.step(i32::MIN / 2, shift, multi),
+            0x23 => l.step(i32::MAX / 2, shift, multi),
+            0x25 | 0x27 => {
+                if let Some(i) = cur {
+                    self.toggle_row(i, Some(vk == 0x27));
+                }
+            }
+            0x0D => {
+                if let Some(i) = cur {
+                    self.toggle_row(i, None);
+                }
+            }
+            0x41 if ctrl && multi => l.sel = l.rows.iter().map(|r| r.key).collect(),
+            0x2E if page != Page::Startup => self.cmd(Cmd::EndTask),
+            0x43 if ctrl => self.cmd(Cmd::CopyRow),
+            27 => l.sel.clear(),
+            0x5D => self.context(None),
+            0x79 if shift => self.context(None),
+            _ => return false,
+        }
+        FOCUS.with(|f| f.set(!matches!(vk, 27)));
+        self.inv_rect(self.body());
+        self.sync_commands();
+        true
+    }
+
+    // ---- menus -----------------------------------------------------------------------------
+    fn popup(&mut self, m: Vec<MI>, at: Option<(i32, i32)>) {
+        let menu = Menu(m);
+        self.modal.push(Box::new(move |h| {
+            if let Some(c) = menu.show(h, at) {
+                crate::win::with(|a| a.cmd(c));
+            }
+        }));
+    }
+    fn more_menu(&mut self) {
+        let (btns, mut m) = self.buttons();
+        let mut v: Vec<MI> = btns.iter().filter(|b| self.overflow.contains(&b.cmd)).map(|b| MI::item(b.label, b.cmd, b.on)).collect();
+        if !v.is_empty() && !m.is_empty() {
+            v.push(MI::Sep);
+        }
+        // A lone "View" flyout opens directly.
+        if v.is_empty() && m.len() == 1 && matches!(m[0], MI::Sub(..)) {
+            if let MI::Sub(_, s) = m.remove(0) {
+                m = s;
+            }
+        }
+        v.append(&mut m);
+        let at = self.wid.iter().find(|w| w.id == Id::More).map(|w| (w.r.x, w.r.b()));
+        self.popup(v, at);
+    }
+    fn combo(&mut self, i: u8) {
+        let r = |t: &str, c: Cmd, on: bool| MI::check(t, c, on);
+        let v = match i {
+            0 => ["Use system setting", "Light", "Dark"].iter().enumerate().map(|(k, t)| r(t, Cmd::Theme(k as u8), self.st.theme == k as u32)).collect(),
+            1 => PAGES.iter().enumerate().map(|(k, p)| r(p.title(), Cmd::StartPage(k as u8), self.st.start_page == k as u32)).collect(),
+            _ => ["High", "Normal", "Low", "Paused"].iter().enumerate().map(|(k, t)| r(t, Cmd::Speed(k as u8), self.st.speed == k as u32)).collect(),
+        };
+        let at = self.wid.iter().find(|w| w.id == Id::Combo(i)).map(|w| (w.r.x, w.r.b()));
+        self.popup(v, at);
+    }
+    fn engine_menu(&mut self, k: usize) {
+        let (Some(s), Res::Gpu(l)) = (&self.snap, self.perf.sel) else { return };
+        let Some(g) = s.perf.gpus.iter().find(|g| g.luid == l) else { return };
+        let v = g.engines.iter().enumerate().map(|(i, e)| MI::check(&e.name, Cmd::EngineSel(k as u8, i as u8), self.perf.engines[k] == i)).collect();
+        self.popup(v, None);
+    }
+    pub fn context(&mut self, at: Option<(i32, i32)>) {
+        if self.dlg.is_some() {
+            return;
+        }
+        let (x, y) = at.unwrap_or(self.mouse);
+        if self.page == Page::Performance {
+            return self.perf_menu();
+        }
+        let multi = self.page == Page::Details;
+        let mut hdr = None;
+        let Some(l) = self.list_mut() else { return };
+        let mut pos = None;
+        if at.is_some() {
+            match l.hit(x, y) {
+                Hit::Header(c) | Hit::Edge(c) => hdr = Some(c),
+                Hit::Row(i, _) | Hit::Expander(i) => {
+                    if !(multi && l.sel.contains(&l.rows[i].key)) {
+                        l.select(i, false, false);
+                    }
+                }
+                _ => return,
+            }
+        } else if let Some(i) = l.focus.and_then(|k| l.row_of(k)) {
+            let r = l.row_rect(i);
+            pos = Some((r.x + 40, r.b()));
+        }
+        self.inv_rect(self.body());
+        self.sync_commands();
+        let m = if let Some(c) = hdr { self.header_menu(c) } else { self.row_menu() };
+        if !m.is_empty() {
+            self.popup(m, pos);
+        }
+    }
+    fn units(&self) -> Vec<MI> {
+        let s = &self.st;
+        let two = |p: u32, f: fn(bool) -> Cmd| vec![MI::check("Percents", f(true), p != 0), MI::check("Values", f(false), p == 0)];
+        vec![MI::sub("&Memory", two(s.mem_pct, Cmd::MemPct)), MI::sub("Dis&k", two(s.disk_pct, Cmd::DiskPct)), MI::sub("&Network", two(s.net_pct, Cmd::NetPct))]
+    }
+    fn header_menu(&self, c: u16) -> Vec<MI> {
+        let Some(l) = self.list() else { return vec![] };
+        if self.page == Page::Details {
+            return vec![MI::item("Hide column", Cmd::HideCol(c), c != 1), MI::item("Select columns", Cmd::Columns, true)];
+        }
+        let mut v: Vec<MI> = l.defs.iter().map(|d| MI::Item(d.title.replace('&', "&&"), Cmd::ColToggle(d.id), d.id != l.defs[0].id, l.cols.iter().any(|c| c.id == d.id && c.on))).collect();
+        if matches!(self.page, Page::Processes | Page::Users) {
+            v.push(MI::Sep);
+            v.push(MI::sub("Resource &values", self.units()));
+        }
+        v
+    }
+    fn row_menu(&self) -> Vec<MI> {
+        let Some(row) = self.sel_row() else { return vec![] };
+        let t = self.target();
+        let has = t.is_some();
+        let kd = MI::sub(
+            "Create &live kernel memory dump file",
+            vec![MI::item("&Full live kernel memory dump", Cmd::KDumpFull, self.elevated), MI::item("&Kernel stacks memory dump", Cmd::KDumpStacks, self.elevated), MI::Sep, MI::item("Change memory dump &settings", Cmd::DumpSettings, true)],
+        );
+        match self.page {
+            Page::Processes => {
+                let mut v = Vec::new();
+                match row.expand {
+                    Some(false) => v.push(MI::item("Ex&pand", Cmd::Expand, true)),
+                    Some(true) => v.push(MI::item("Colla&pse", Cmd::Collapse, true)),
+                    None => {}
+                }
+                let Some(t) = t else { return v };
+                if row.sub >> 30 == 3 {
+                    v.extend([MI::item("&Open Services", Cmd::OpenServices, true), MI::item("Search o&nline", Cmd::Search, true)]);
+                    return v;
+                }
+                if t.hwnd.is_some() {
+                    v.push(MI::item("Switch &to", Cmd::SwitchTo, true));
+                }
+                let exp = t.image.eq_ignore_ascii_case("explorer.exe") && !t.win_only;
+                v.push(if exp { MI::item("&Restart", Cmd::Restart, true) } else { MI::item("&End task", Cmd::EndTask, true) });
+                v.push(MI::sub("Resource &values", self.units()));
+                v.push(MI::item("Provide &feedback", Cmd::Feedback, true));
+                v.push(MI::Sep);
+                v.extend([
+                    MI::check("Efficiency &mode", Cmd::Eco, t.eco).enable(!t.win_only && t.kind != 2),
+                    MI::item("&Debug", Cmd::Debug, actions::has_debugger()),
+                    MI::item("&Create memory dump file", Cmd::Dump, true),
+                ]);
+                if t.pid == 4 {
+                    v.push(kd);
+                }
+                v.extend([
+                    MI::Sep,
+                    MI::item("&Go to details", Cmd::GoDetails, true),
+                    MI::item("&Open file location", Cmd::OpenLoc, !t.path.is_empty()),
+                    MI::item("&Search online", Cmd::Search, true),
+                    MI::item("Propert&ies", Cmd::Props, !t.path.is_empty()),
+                ]);
+                v
+            }
+            Page::Details => {
+                let Some(t) = t else { return vec![] };
+                let one = t.pids.len() == 1;
+                let cur = actions::priority(t.pid);
+                let pr = [("&Realtime", 0x100), ("&High", 0x80), ("&Above normal", 0x8000), ("&Normal", 0x20), ("&Below normal", 0x4000), ("&Low", 0x40)].iter().map(|(n, c)| MI::check(n, Cmd::Prio(*c), cur == *c)).collect();
+                let virt = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt);
+                let mut v = vec![
+                    if t.image.eq_ignore_ascii_case("explorer.exe") { MI::item("&Restart", Cmd::Restart, true) } else { MI::item("&End task", Cmd::EndTask, true) },
+                    MI::item("End process &tree", Cmd::EndTree, true),
+                    MI::item("Provide feedback", Cmd::Feedback, true),
+                    MI::Sep,
+                    MI::check("Efficiency &mode", Cmd::Eco, t.eco),
+                    MI::sub("Set &priority", pr),
+                    MI::item("Set a&ffinity", Cmd::Affinity, one),
+                    MI::Sep,
+                    MI::item("&Analyze wait chain", Cmd::WaitChain, one),
+                    MI::item("&Debug", Cmd::Debug, one && actions::has_debugger()),
+                    MI::check("UAC &virtualization", Cmd::Virt, virt == Some(Virt::Enabled)).enable(one && matches!(virt, Some(Virt::Enabled | Virt::Disabled))),
+                    MI::item("&Create memory dump file", Cmd::Dump, one),
+                ];
+                if t.pid == 4 {
+                    v.push(kd);
+                }
+                v.extend([
+                    MI::Sep,
+                    MI::item("&Open file location", Cmd::OpenLoc, !t.path.is_empty()),
+                    MI::item("Search o&nline", Cmd::Search, true),
+                    MI::item("P&roperties", Cmd::Props, !t.path.is_empty()),
+                    MI::item("Go to &service(s)", Cmd::GoServices, self.snap.as_ref().is_some_and(|s| s.services.iter().any(|x| x.pid == t.pid))),
+                ]);
+                v
+            }
+            Page::Startup => {
+                let Some(i) = self.sel_start() else { return vec![] };
+                vec![
+                    if i.enabled { MI::item("Dis&able", Cmd::Disable, true) } else { MI::item("E&nable", Cmd::Enable, true) },
+                    MI::Sep,
+                    MI::item("&Open file location", Cmd::OpenLoc, !i.path.is_empty()),
+                    MI::item("&Search online", Cmd::Search, true),
+                    MI::item("Propert&ies", Cmd::Props, !i.path.is_empty()),
+                ]
+            }
+            Page::Users => {
+                let mut v = Vec::new();
+                match row.expand {
+                    Some(false) => v.push(MI::item("Ex&pand", Cmd::Expand, true)),
+                    Some(true) => v.push(MI::item("Colla&pse", Cmd::Collapse, true)),
+                    None => {}
+                }
+                if let Some(u) = self.sel_user() {
+                    let me = u.id == users::current();
+                    v.extend([MI::item("&Switch user", Cmd::Connect, !me), MI::item("Si&gn out", Cmd::SignOut, true), MI::item("Dis&connect", Cmd::Disconnect, true), MI::Sep, MI::item("Send &message", Cmd::Message, true), MI::item("Manage user &accounts", Cmd::ManageUsers, true)]);
+                } else if has {
+                    v.extend([MI::item("&End task", Cmd::EndTask, true), MI::Sep, MI::item("&Go to details", Cmd::GoDetails, true), MI::item("&Open file location", Cmd::OpenLoc, true), MI::item("&Search online", Cmd::Search, true), MI::item("Propert&ies", Cmd::Props, true)]);
+                }
+                v
+            }
+            Page::Services => {
+                let Some(x) = self.sel_svc() else { return vec![] };
+                let stop = x.state == 4 && x.accepts & 1 != 0;
+                vec![
+                    MI::item("&Start", Cmd::SvcStart, x.state == 1),
+                    MI::item("S&top", Cmd::SvcStop, stop),
+                    MI::item("&Restart", Cmd::SvcRestart, stop),
+                    MI::Sep,
+                    MI::item("&Open Services", Cmd::OpenServices, true),
+                    MI::item("Search o&nline", Cmd::Search, true),
+                    MI::item("Go to &details", Cmd::GoDetails, x.pid != 0),
+                ]
+            }
+            Page::AppHistory => vec![MI::item("&Open app", Cmd::OpenApp, true)],
+            _ => vec![],
+        }
+    }
+    fn perf_menu(&mut self) {
+        let Some(s) = &self.snap else { return };
+        let sel = self.perf.sel;
+        let st = &self.st;
+        let mut v = Vec::new();
+        let sidebar = matches!(self.perf.hit(self.mouse.0, self.mouse.1), PHit::Side(_) | PHit::SideBg);
+        if sidebar {
+            v.push(MI::check("Summary vie&w", Cmd::Summary, self.perf.summary == 2));
+            v.push(MI::check("Hide &graphs", Cmd::SideGraphs, st.side_graphs == 0));
+        } else {
+            match sel {
+                Res::Cpu => {
+                    let g = |i: u8, t: &str| MI::check(t, Cmd::CpuGraph(i), st.cpu_graph == i as u32);
+                    v.push(MI::sub("C&hange graph to", vec![g(0, "&Overall utilization"), g(1, "&Logical processors"), g(2, "&NUMA nodes").enable(s.perf.cpu.nodes.len() > 1)]));
+                    v.push(MI::check("Show &kernel times", Cmd::Kernel, st.kernel != 0));
+                    v.push(MI::Sep);
+                }
+                Res::Gpu(_) => {
+                    v.push(MI::sub("C&hange graph to", vec![MI::check("&Single engine", Cmd::GpuSingle(true), st.gpu_single != 0), MI::check("Multiple &engines", Cmd::GpuSingle(false), st.gpu_single == 0)]));
+                    v.push(MI::Sep);
+                }
+                _ => {}
+            }
+            v.push(MI::check("Graph summary vie&w", Cmd::Summary, self.perf.summary == 1));
+        }
+        let mut w = vec![MI::check("C&PU", Cmd::View(Res::Cpu), sel == Res::Cpu), MI::check("&Memory", Cmd::View(Res::Mem), sel == Res::Mem)];
+        let many = |t: &str, r: Vec<(String, Res)>| -> Option<MI> {
+            match r.len() {
+                0 => None,
+                1 => Some(MI::check(t, Cmd::View(r[0].1), sel == r[0].1)),
+                _ => Some(MI::sub(t, r.into_iter().map(|(n, r)| MI::check(&n, Cmd::View(r), sel == r)).collect())),
+            }
+        };
+        let p = &s.perf;
+        w.extend(many("&Disk", p.disks.iter().map(|d| (d.title(), Res::Disk(d.index))).collect()));
+        w.extend(many("&Network", p.nets.iter().map(|n| (n.alias.clone(), Res::Net(n.luid))).collect()));
+        w.extend(many("&GPU", p.gpus.iter().filter(|g| !g.npu).map(|g| (format!("GPU {}", g.index), Res::Gpu(g.luid))).collect()));
+        w.extend(many("NP&U", p.gpus.iter().filter(|g| g.npu).map(|g| (format!("NPU {}", g.index), Res::Gpu(g.luid))).collect()));
+        v.push(MI::sub("&View", w));
+        if matches!(sel, Res::Net(_)) {
+            v.push(MI::item("View network &details", Cmd::NetDetails, true));
+        }
+        v.push(MI::Sep);
+        v.push(MI::item("&Copy\tCtrl+C", Cmd::Copy, true));
+        self.popup(v, None);
+    }
+
+    // ---- dialogs ------------------------------------------------------------------------------
+    pub fn show_dialog(&mut self, mut d: Dialog) {
+        self.blur();
+        self.cancel_drag();
+        if let Some(i) = d.inputs.first_mut() {
+            i.1.focus = true;
+        }
+        if d.width == 0 {
+            d.width = 440;
+        }
+        d.layout(&mut self.tx, Rect::new(0, 0, self.w, self.h), self.s);
+        self.dlg = Some(d);
+        self.inv();
+    }
+    pub fn close_dialog(&mut self, ok: bool) {
+        if let Some(mut d) = self.dlg.take() {
+            self.inv();
+            if ok {
+                if let Some(f) = d.done.take() {
+                    f(self, &d);
+                }
+            }
+        }
+    }
+    pub fn error(&mut self, title: &str, code: u32) {
+        let msg = match code {
+            5 if !self.elevated => "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".to_string(),
+            5 => "Access denied.".into(),
+            c => win_err(c),
+        };
+        self.show_dialog(Dialog::info(title, &["The operation could not be completed.", &msg]));
+    }
+    fn end(&mut self, pids: Vec<u32>, tree: bool) {
+        let mut all = pids.clone();
+        if tree {
+            if let Some(s) = &self.snap {
+                let mut i = 0;
+                while i < all.len() {
+                    let me = s.procs.iter().find(|p| p.pid == all[i]).map_or(0, |p| p.st.create);
+                    for p in &s.procs {
+                        if p.ppid == all[i] && p.pid != 0 && !all.contains(&p.pid) && p.st.create >= me {
+                            all.push(p.pid);
+                        }
+                    }
+                    i += 1;
+                }
+            }
+        }
+        let mut err = None;
+        for p in &all {
+            match actions::kill(*p) {
+                // 87: it exited on its own while we were working through the list.
+                Ok(()) | Err(87) => {}
+                Err(e) => err = Some(e),
+            }
+        }
+        self.eng.refresh();
+        if let Some(e) = err {
+            self.error(if tree { "Unable to terminate process tree" } else { "Unable to terminate process" }, e);
+        }
+    }
+    fn end_task(&mut self, tree: bool) {
+        let Some(t) = self.target() else { return };
+        if t.win_only {
+            if let Some(h) = t.hwnd {
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(h as _)), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+            }
+            return;
+        }
+        if t.pids.iter().any(|p| actions::critical(*p)) {
+            let mut d = Dialog::new(
+                &format!("Do you want to end the system process '{}'?", t.name),
+                &["Ending this process will cause Windows to become unusable or shut down, causing you to lose any data hasn't been saved. Are you sure you want to continue?"],
+                "Shut down",
+                "Cancel",
+                move |a, _| a.end(t.pids, tree),
+            );
+            d.check = Some(("Abandon unsaved data and shut down.".into(), false));
+            d.need_check = true;
+            d.focus = 1;
+            return self.show_dialog(d);
+        }
+        if self.page != Page::Details {
+            return self.end(t.pids, tree);
+        }
+        let many = t.pids.len() > 1;
+        let (a, b, c) = match (many, tree) {
+            (false, false) => (format!("Do you want to end {}?", t.name), "If an open program is associated with this process, it will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process"),
+            (false, true) => (format!("Do you want to end the process tree of {}?", t.name), "If open programs or processes are associated with this process tree, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree"),
+            (true, false) => ("Do you want to end the selected processes?".into(), "If open programs are associated with the selected processes, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process"),
+            (true, true) => ("Do you want to end the selected process trees?".into(), "If open programs or processes are associated with the selected process trees, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree"),
+        };
+        self.show_dialog(Dialog::new(&a, &[b], c, "Cancel", move |x, _| x.end(t.pids, tree)));
+    }
+    fn set_eco(&mut self, t: Target) {
+        let mut err = None;
+        for p in &t.pids {
+            if let Err(e) = actions::set_eco(*p, !t.eco) {
+                err = Some(e);
+            }
+        }
+        self.eng.refresh();
+        if let Some(e) = err {
+            self.error("Unable to turn on Efficiency mode", e);
+        }
+    }
+    fn eco(&mut self) {
+        let Some(t) = self.target().filter(|t| !t.win_only) else { return };
+        if t.eco || self.st.ask_eco == 0 {
+            return self.set_eco(t);
+        }
+        let mut d = Dialog::new(
+            &format!("Do you want to turn on Efficiency mode for '{}'?", t.name),
+            &["Efficiency mode will lower process priority and improve power efficiency but may cause instability for certain processes. Do you want to continue?"],
+            "Turn on Efficiency mode",
+            "Cancel",
+            move |a, d| {
+                if d.check.as_ref().is_some_and(|c| c.1) {
+                    a.st.ask_eco = 0;
+                    a.dirty = true;
+                }
+                a.set_eco(t);
+            },
+        );
+        d.check = Some(("Don't ask me again".into(), false));
+        self.show_dialog(d);
+    }
+    fn affinity(&mut self) {
+        let Some(t) = self.target() else { return };
+        match actions::affinity(t.pid) {
+            Err(e) => self.error("Unable to access or set process affinity", e),
+            Ok((g, m, sys)) => {
+                let mut list = vec![Check { label: "<All Processors>".into(), on: m == sys, id: 0, indent: 0 }];
+                for i in 0..64 {
+                    if sys >> i & 1 == 1 {
+                        list.push(Check { label: if g > 0 { format!("CPU {i} (Group {g})") } else { format!("CPU {i}") }, on: m >> i & 1 == 1, id: 1 << i, indent: 0 });
+                    }
+                }
+                let pid = t.pid;
+                let mut d = Dialog::new("Processor affinity", &[&format!("Which processors are allowed to run \"{}\"?", t.image)], "OK", "Cancel", move |a, d| {
+                    let m = d.list.iter().filter(|c| c.on).fold(0, |m, c| m | c.id as usize);
+                    if let Err(e) = actions::set_affinity(pid, m) {
+                        a.error("Unable to access or set process affinity", e);
+                    }
+                });
+                d.list = list;
+                d.all = true;
+                d.need_list = true;
+                self.show_dialog(d);
+            }
+        }
+    }
+    fn columns(&mut self) {
+        let Some(l) = self.list() else { return };
+        let list = l.defs.iter().filter(|d| d.id != l.defs[0].id).map(|d| Check { label: d.title.into(), on: l.cols.iter().any(|c| c.id == d.id && c.on), id: d.id as u64, indent: 0 }).collect();
+        let mut d = Dialog::new("Select columns", &["Select the columns that will appear on the table."], "OK", "Cancel", |a, d| {
+            if let Some(l) = a.list_mut() {
+                for k in &d.list {
+                    if let Some(c) = l.cols.iter_mut().find(|c| c.id as u64 == k.id) {
+                        c.on = k.on;
+                    }
+                }
+                l.clamp();
+            }
+            a.save_cols();
+            a.inv();
+        });
+        d.list = list;
+        self.show_dialog(d);
+    }
+    fn wait_chain(&mut self) {
+        let Some(t) = self.target() else { return };
+        let name = t.image.clone();
+        let pid = t.pid;
+        self.eng.job(move || actions::wait_chain(pid), move |a, v| {
+            let nm = |p: u32| a.snap.as_ref().and_then(|s| s.procs.iter().find(|x| x.pid == p)).map_or(format!("PID {p}"), |x| x.st.image.clone());
+            let hung = a.snap.as_ref().is_some_and(|s| s.wins.iter().any(|w| w.pid == pid && w.hung));
+            let susp = a.snap.as_ref().is_some_and(|s| s.procs.iter().any(|p| p.pid == pid && p.suspended));
+            let mut list: Vec<Check> = Vec::new();
+            let others: Vec<u32> = v.iter().flat_map(|n| n.chain.iter().map(|c| c.0)).filter(|p| *p != pid).collect();
+            for n in v.iter().filter(|n| !n.chain.is_empty()) {
+                list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(n.pid), n.pid, n.tid), on: false, id: n.pid as u64, indent: 0 });
+                for (k, c) in n.chain.iter().enumerate() {
+                    list.push(Check { label: format!("{} (PID: {}) Thread: {}", nm(c.0), c.0, c.1), on: false, id: c.0 as u64, indent: k as i32 + 1 });
+                }
+            }
+            let msg = if v.iter().any(|n| n.cycle) {
+                format!("{name} is in deadlock. You can end the process to resolve the deadlock immediately, or you can wait to see if the issue resolves itself.")
+            } else if let Some(o) = others.first() {
+                format!("{name} is waiting for another process ({}).", nm(*o))
+            } else if v.iter().any(|n| n.network) {
+                format!("One or more threads of {name} are waiting to finish network I/O.")
+            } else if !list.is_empty() {
+                format!("One or more threads of {name} are in waiting status.")
+            } else if susp {
+                format!("{name} is suspended.")
+            } else if hung {
+                format!("{name} is not responding.")
+            } else {
+                format!("{name} is running normally.")
+            };
+            let mut d = if list.is_empty() {
+                Dialog::info("Analyze wait chain", &[&msg])
+            } else {
+                let mut d = Dialog::new("Analyze wait chain", &["The analyze wait chain tree shows which processes (root nodes in the tree) are using, or waiting to use, a resource that is being used by another process (child nodes in the tree) and is required for the selected process to continue.", &msg], "End process", "Cancel", |a, d| {
+                    let mut p: Vec<u32> = d.list.iter().filter(|c| c.on).map(|c| c.id as u32).collect();
+                    p.dedup();
+                    a.end(p, false);
+                });
+                d.list = list;
+                d.need_list = true;
+                d
+            };
+            d.width = 520;
+            a.show_dialog(d);
+        });
+    }
+    fn dump_done(&mut self, r: Result<String, String>) {
+        self.dlg = None;
+        match r {
+            Ok(p) => {
+                let q = p.clone();
+                let mut d = Dialog::new("Collecting process memory dump", &["The file has been successfully created.", &format!("The file is located at \"{p}\"")], "Open file location", "OK", move |a, _| a.open_loc(q));
+                d.width = 480;
+                self.show_dialog(d);
+            }
+            Err(e) => self.show_dialog(Dialog::info("Dump process", &["The operation could not be completed.", &e])),
+        }
+    }
+    fn dump(&mut self) {
+        let Some(t) = self.target() else { return };
+        let mut d = Dialog::info("Collecting process memory dump", &["Please wait while the process is written to the file."]);
+        d.busy = true;
+        d.close = String::new();
+        self.show_dialog(d);
+        let (pid, img) = (t.pid, t.image);
+        let el = self.elevated;
+        self.eng.job(move || actions::dump(pid, &img), move |a, r| {
+            a.dump_done(r.map_err(|e| if e == 5 && !el { "You need administrator privileges to complete this task. Select 'Run as administrator' from the Navigation pane and try again.".into() } else { win_err(e) }))
+        });
+    }
+    fn kernel_dump(&mut self, stacks: bool) {
+        let s = &self.st;
+        let o = actions::KDump { stacks_only: stacks, abort_on_pressure: s.dump_abort != 0, hypervisor: s.dump_hv != 0, nonessential: s.dump_noness != 0, user: s.dump_user != 0 };
+        let mut d = Dialog::info("Collecting kernel memory dump", &["Please wait while the live kernel dump is written to the file."]);
+        d.busy = true;
+        d.close = String::new();
+        self.show_dialog(d);
+        self.eng.job(move || actions::kernel_dump(o), |a, r| a.dump_done(r));
+    }
+    fn open_loc(&mut self, p: String) {
+        self.eng.job(move || actions::open_location(&p), |a, r| {
+            if let Err(e) = r {
+                a.error("Open file location", e);
+            }
+        });
+    }
+    fn shell(&mut self, verb: Option<&'static str>, f: &str, args: &str) {
+        let (f, args) = (f.to_string(), args.to_string());
+        self.modal.push(Box::new(move |_| {
+            if let Err(e) = actions::shell(verb, &f, &args) {
+                if e != 1223 {
+                    crate::win::with(|a| a.error("Task Manager", e));
+                }
+            }
+        }));
+    }
+    fn toggle_startup(&mut self, on: bool) {
+        let Some(i) = self.sel_start().cloned() else { return };
+        match startup::set_enabled(&i, on) {
+            Ok(()) => {
+                self.load_startup();
+            }
+            Err(e) => self.error("Startup apps", e),
+        }
+    }
+    fn svc(&mut self, c: Ctl) {
+        let Some(n) = self.sel_svc().map(|x| x.name.clone()) else { return };
+        self.eng.job(move || services::control(&n, c), move |a, r| {
+            a.eng.refresh();
+            if let Err(e) = r {
+                a.error(match c { Ctl::Start => "Unable to start service", Ctl::Stop => "Unable to stop service", Ctl::Restart => "Unable to restart service" }, e);
+            }
+        });
+    }
+    fn select_pid(&mut self, page: Page, pid: u32) {
+        self.search.clear();
+        self.go(page);
+        self.rebuild();
+        let find = |a: &App| -> Option<usize> {
+            let (s, l) = (a.snap.as_ref()?, a.list()?);
+            l.rows.iter().position(|r| if page == Page::Details { s.procs[r.idx as usize].pid == pid } else { s.services[r.idx as usize].pid == pid })
+        };
+        if let Some(i) = find(self) {
+            if let Some(l) = self.list_mut() {
+                l.select(i, false, false);
+            }
+        }
+        if page == Page::Services {
+            let keys: Vec<u64> = self.snap.iter().flat_map(|s| s.services.iter()).filter(|x| x.pid == pid).map(|x| hash(&x.name)).collect();
+            if let Some(l) = self.list_mut() {
+                l.sel = keys;
+            }
+        }
+        self.layout();
+        self.inv();
+    }
+
+    pub fn cmd(&mut self, c: Cmd) {
+        match c {
+            Cmd::None => {}
+            Cmd::RunTask => self.modal.push(Box::new(|h| actions::run_dialog(h, HICON::default()))),
+            Cmd::EndTask => self.end_task(false),
+            Cmd::EndTree => self.end_task(true),
+            Cmd::Restart => {
+                let Some(t) = self.target() else { return };
+                self.eng.job(
+                    move || {
+                        for p in &t.pids {
+                            let _ = actions::kill(*p);
+                        }
+                        // Winlogon normally brings the shell back; start it if it does not.
+                        std::thread::sleep(std::time::Duration::from_millis(1500));
+                        let up = unsafe { FindWindowW(windows::core::w!("Shell_TrayWnd"), None).is_ok() };
+                        if !up {
+                            let _ = actions::spawn("explorer.exe");
+                        }
+                    },
+                    |a, _| a.eng.refresh(),
+                );
+            }
+            Cmd::Eco => self.eco(),
+            Cmd::SwitchTo => {
+                if let Some(h) = self.target().and_then(|t| t.hwnd) {
+                    unsafe {
+                        let h = HWND(h as _);
+                        if IsIconic(h).as_bool() {
+                            let _ = ShowWindowAsync(h, SW_RESTORE);
+                        }
+                        let _ = SetForegroundWindow(h);
+                        if self.st.min_on_use != 0 {
+                            let _ = ShowWindowAsync(self.hwnd, SW_MINIMIZE);
+                        }
+                    }
+                }
+            }
+            Cmd::Expand | Cmd::Collapse => {
+                if let Some(i) = self.list().and_then(|l| l.sel.last().and_then(|k| l.row_of(*k))) {
+                    self.toggle_row(i, Some(c == Cmd::Expand));
+                }
+            }
+            Cmd::ExpandAll | Cmd::CollapseAll => {
+                self.model.open.clear();
+                if c == Cmd::ExpandAll {
+                    let k: Vec<u64> = self.model.groups.iter().map(|g| g.key).collect();
+                    self.model.open.extend(k);
+                }
+                self.rebuild();
+                self.inv_rect(self.body());
+            }
+            Cmd::Group => {
+                self.st.group ^= 1;
+                self.dirty = true;
+                self.rebuild();
+                self.inv_rect(self.body());
+            }
+            Cmd::GoDetails => {
+                if let Some(t) = self.target() {
+                    self.select_pid(Page::Details, t.pid);
+                }
+            }
+            Cmd::GoServices => {
+                if let Some(t) = self.target() {
+                    self.select_pid(Page::Services, t.pid);
+                }
+            }
+            Cmd::OpenLoc => {
+                if let Some(t) = self.target().filter(|t| !t.path.is_empty()) {
+                    self.open_loc(t.path);
+                }
+            }
+            Cmd::Search => {
+                if let Some(t) = self.target() {
+                    let q = if self.page == Page::Services { format!("{} {}", t.name, t.image) } else { format!("{} {}", t.image, t.name.trim_end_matches(|c: char| c == ')' || c.is_ascii_digit()).trim_end_matches(" (")) };
+                    self.modal.push(Box::new(move |_| {
+                        let _ = actions::search_online(&q);
+                    }));
+                }
+            }
+            Cmd::Props => {
+                if let Some(t) = self.target() {
+                    self.shell(Some("properties"), &t.path, "");
+                }
+            }
+            Cmd::Debug => {
+                let Some(t) = self.target() else { return };
+                let img = t.image.clone();
+                let mut d = Dialog::new(&format!("Do you want to debug '{img}'?"), &["Attaching a debugger may result in loss of data."], "Debug", "Cancel", move |a, _| {
+                    if let Err(e) = actions::debug(t.pid) {
+                        a.error("Unable to attach debugger", e);
+                    }
+                });
+                d.focus = 1;
+                self.show_dialog(d);
+            }
+            Cmd::Dump => self.dump(),
+            Cmd::KDumpFull => self.kernel_dump(false),
+            Cmd::KDumpStacks => self.kernel_dump(true),
+            Cmd::DumpSettings => {
+                self.cards[2] = true;
+                self.go(Page::Settings);
+            }
+            Cmd::WaitChain => self.wait_chain(),
+            Cmd::Affinity => self.affinity(),
+            Cmd::Virt => {
+                let Some(t) = self.target() else { return };
+                let on = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt) == Some(Virt::Enabled);
+                self.show_dialog(Dialog::new(
+                    &format!("Do you want to change virtualization for '{}'?", t.image),
+                    &["Changing virtualization for a process may lead to undesired results including loss of data. You should do this only for debugging."],
+                    "Change virtualization",
+                    "Cancel",
+                    move |a, _| {
+                        if let Err(e) = actions::set_virtualization(t.pid, !on) {
+                            a.error("Unable to set virtualization", e);
+                        }
+                    },
+                ));
+            }
+            Cmd::Prio(v) => {
+                let Some(t) = self.target() else { return };
+                let eco = t.eco;
+                let body = if eco { "Changing the priority will turn off Efficiency mode. Do you want to continue?" } else { "Changing the priority of certain processes could cause system instability." };
+                let title = if t.pids.len() > 1 { "Do you want to change the priority of the selected processes?".into() } else { format!("Do you want to change the priority of '{}'?", t.image) };
+                self.show_dialog(Dialog::new(&title, &[body], "Change priority", "Cancel", move |a, _| {
+                    for p in &t.pids {
+                        if eco {
+                            let _ = actions::set_eco(*p, false);
+                        }
+                        match actions::set_priority(*p, windows::Win32::System::Threading::PROCESS_CREATION_FLAGS(v)) {
+                            Err(e) => a.error("Unable to change priority", e),
+                            Ok(false) if v == 0x100 => a.show_dialog(Dialog::info("Unable to change priority", &["Unable to set priority to Realtime. The priority was set to High instead."])),
+                            _ => {}
+                        }
+                    }
+                    a.eng.refresh();
+                }));
+            }
+            Cmd::OnTop => {
+                self.st.on_top ^= 1;
+                self.dirty = true;
+                crate::win::set_topmost(self.hwnd, self.st.on_top != 0);
+            }
+            Cmd::MemPct(b) | Cmd::DiskPct(b) | Cmd::NetPct(b) => {
+                *(match c { Cmd::MemPct(_) => &mut self.st.mem_pct, Cmd::DiskPct(_) => &mut self.st.disk_pct, _ => &mut self.st.net_pct }) = b as u32;
+                self.dirty = true;
+                self.inv_rect(self.body());
+            }
+            Cmd::ColToggle(id) => {
+                if let Some(l) = self.list_mut() {
+                    if let Some(k) = l.cols.iter_mut().find(|k| k.id == id) {
+                        k.on = !k.on;
+                    }
+                    l.clamp();
+                }
+                self.save_cols();
+                self.inv_rect(self.body());
+            }
+            Cmd::HideCol(id) => {
+                if let Some(k) = self.list_mut().and_then(|l| l.cols.iter_mut().find(|k| k.id == id)) {
+                    k.on = false;
+                }
+                self.save_cols();
+                self.inv_rect(self.body());
+            }
+            Cmd::FitCol(id) => self.fit(id),
+            Cmd::Columns => self.columns(),
+            Cmd::Copy => {
+                if let Some(s) = &self.snap {
+                    set_clipboard(&self.perf.report(&s.perf, &self.st));
+                }
+            }
+            Cmd::CopyRow => {
+                let t = self.copy_rows();
+                if !t.is_empty() {
+                    set_clipboard(&t);
+                }
+            }
+            Cmd::ResMon => self.shell(None, "resmon.exe", ""),
+            Cmd::NetDetails => self.net_details(),
+            Cmd::CpuGraph(i) => {
+                self.st.cpu_graph = i as u32;
+                self.pref();
+            }
+            Cmd::Kernel => {
+                self.st.kernel ^= 1;
+                self.pref();
+            }
+            Cmd::SideGraphs => {
+                self.st.side_graphs ^= 1;
+                self.pref();
+            }
+            Cmd::GpuSingle(b) => {
+                self.st.gpu_single = b as u32;
+                self.pref();
+            }
+            Cmd::EngineSel(k, i) => {
+                self.perf.engines[k as usize & 3] = i as usize;
+                self.inv_rect(self.body());
+            }
+            Cmd::Summary => {
+                let side = matches!(self.perf.hit(self.mouse.0, self.mouse.1), PHit::Side(_) | PHit::SideBg);
+                self.perf.summary = if self.perf.summary != 0 { 0 } else if side { 2 } else { 1 };
+                self.layout();
+                self.inv();
+            }
+            Cmd::View(r) => {
+                self.perf.sel = r;
+                self.perf.scroll = 0;
+                self.inv_rect(self.body());
+            }
+            Cmd::OpenApp => {
+                if let Some(h) = self.sel_row().and_then(|r| self.hist.get(r.idx as usize)) {
+                    let l = h.launch();
+                    self.shell(None, &l, "");
+                }
+            }
+            Cmd::ClearHistory => {
+                let t = unsafe { windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime() };
+                (self.st.hist_since_lo, self.st.hist_since_hi) = (t.dwLowDateTime, t.dwHighDateTime);
+                self.dirty = true;
+                self.hist.clear();
+                self.load_history();
+                self.rebuild();
+                self.inv_rect(self.body());
+            }
+            Cmd::Enable => self.toggle_startup(true),
+            Cmd::Disable => self.toggle_startup(false),
+            Cmd::TaskScheduler => self.shell(None, "taskschd.msc", ""),
+            Cmd::Disconnect => {
+                let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                self.show_dialog(Dialog::new("Disconnect user", &["Are you sure you want to disconnect the selected user(s)?"], "Disconnect user", "Cancel", move |a, _| {
+                    if let Err(e) = users::disconnect(id) {
+                        a.error("Disconnect user", e);
+                    }
+                }));
+            }
+            Cmd::SignOut => {
+                let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                self.show_dialog(Dialog::new("Do you want to continue?", &["If you sign out a user, the user's unsaved data might be lost."], "Sign out user", "Cancel", move |a, _| {
+                    if let Err(e) = users::logoff(id) {
+                        a.error("Sign out user", e);
+                    }
+                }));
+            }
+            Cmd::Connect => {
+                let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                let mut d = Dialog::new("Switch user", &[], "OK", "Cancel", move |a, d| {
+                    if let Err(e) = users::connect(id, &d.inputs[0].1.str()) {
+                        a.error("Switch user", e);
+                    }
+                });
+                d.inputs.push(("Enter the selected user's password".into(), TextBox { password: true, ..Default::default() }));
+                self.show_dialog(d);
+            }
+            Cmd::Message => {
+                let Some(id) = self.sel_user().map(|u| u.id) else { return };
+                let t = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+                let me = expand("%USERNAME%");
+                let mut title = TextBox::default();
+                title.insert(&format!("Message from {me} - {} {}:{:02}", short_date(&t), t.wHour, t.wMinute));
+                let mut d = Dialog::new("Send message", &[], "Send", "Cancel", move |a, d| {
+                    if let Err(e) = users::message(id, &d.inputs[0].1.str(), &d.inputs[1].1.str()) {
+                        a.error(&format!("Your message to user with SessionId={id} could not be sent."), e);
+                    }
+                });
+                d.inputs = vec![("Message title".into(), title), ("Message".into(), TextBox::default())];
+                self.show_dialog(d);
+            }
+            Cmd::ManageUsers => self.shell(None, "ms-settings:otherusers", ""),
+            Cmd::SvcStart => self.svc(Ctl::Start),
+            Cmd::SvcStop => self.svc(Ctl::Stop),
+            Cmd::SvcRestart => self.svc(Ctl::Restart),
+            Cmd::OpenServices => self.shell(None, "services.msc", ""),
+            Cmd::Speed(v) => {
+                self.st.speed = v as u32;
+                self.eng.set_interval(self.st.interval());
+                self.pref();
+            }
+            Cmd::Refresh => self.eng.refresh(),
+            Cmd::Theme(v) => {
+                self.st.theme = v as u32;
+                self.dirty = true;
+                self.reload_theme();
+            }
+            Cmd::StartPage(v) => {
+                self.st.start_page = v as u32;
+                self.pref();
+            }
+            Cmd::Reset => {
+                self.show_dialog(Dialog::new("Do you want to reset all settings to default?", &["This action resets all settings to default. Do you want to continue?"], "Reset", "Cancel", |a, _| {
+                    let win = a.st.win;
+                    a.st = Settings { win, ..Default::default() };
+                    for i in 0..a.lists.len() {
+                        let l = &a.lists[i];
+                        a.lists[i] = List::new(l.name, l.defs, l.big, 1, false, &a.st);
+                        let l = &a.lists[i];
+                        let (n, v) = (l.name, l.serialize());
+                        a.st.set_cols(n, v);
+                    }
+                    a.eng.set_interval(a.st.interval());
+                    crate::win::set_topmost(a.hwnd, false);
+                    a.dirty = true;
+                    a.reload_theme();
+                    a.layout();
+                    a.show_dialog(Dialog::info("Reset settings", &["Reset completed"]));
+                }));
+            }
+            Cmd::Feedback => self.shell(None, "feedback-hub:", ""),
+            Cmd::Exit => unsafe {
+                let _ = PostMessageW(Some(self.hwnd), WM_CLOSE, WPARAM(0), LPARAM(0));
+            },
+            Cmd::Restore => crate::win::restore(self.hwnd),
+            Cmd::Nav(p) => self.go(p),
+            Cmd::Admin => {
+                self.save();
+                let page = PAGES.iter().position(|p| *p == self.page).unwrap_or(0);
+                self.modal.push(Box::new(move |h| {
+                    if actions::relaunch_admin(&format!("--replace --page {page}")).is_ok() {
+                        unsafe {
+                            let _ = PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0));
+                        }
+                    }
+                }));
+            }
+        }
+    }
+    fn pref(&mut self) {
+        self.dirty = true;
+        self.layout();
+        self.inv_rect(self.body());
+    }
+    fn fit(&mut self, id: u16) {
+        let texts: Vec<(String, bool)> = {
+            let (Some(l), Some(s)) = (self.list(), self.snap.as_deref()) else { return };
+            l.rows
+                .iter()
+                .filter(|r| r.kind != Kind::Group)
+                .map(|r| {
+                    let c = self.any_cell(r, id, s);
+                    (c.text.into_owned(), c.icon.is_some())
+                })
+                .collect()
+        };
+        let mut w = 0f32;
+        for (t, i) in &texts {
+            w = w.max(self.tx.width(t, font::UI) + if *i { 46.0 * self.s } else { 0.0 });
+        }
+        let s = self.s;
+        let big = self.list().is_some_and(|l| l.big);
+        let hw = self.list().map(|l| l.def(id).title).unwrap_or("");
+        let hw = self.tx.width(hw, font::UI);
+        if let Some(k) = self.list_mut().and_then(|l| l.cols.iter_mut().find(|k| k.id == id)) {
+            k.w = ((w.max(hw) / s) as i32 + if big && id == c::NAME { 26 } else { 16 }).clamp(30, 1200);
+        }
+        self.save_cols();
+        self.inv_rect(self.body());
+    }
+    fn any_cell(&self, r: &Row, id: u16, s: &Snap) -> Cell {
+        match self.page {
+            Page::Processes => self.model.cell(r, id, s, &self.st, &self.th),
+            Page::Users => user_cell(s, &self.model, r, id, &self.st, &self.th, Some(0)),
+            Page::Details => detail_cell(&s.procs[r.idx as usize], id, s, &self.st),
+            Page::Services => service_cell(s, r, id, Some(0)),
+            Page::Startup => Self::start_cell(&self.start[r.idx as usize], id, Some(s)),
+            Page::AppHistory => self.hist[r.idx as usize].cell(id),
+            _ => Cell::default(),
+        }
+    }
+    fn copy_rows(&self) -> String {
+        let (Some(l), Some(s)) = (self.list(), self.snap.as_deref()) else { return String::new() };
+        let ids: Vec<u16> = l.cols.iter().filter(|c| c.on).map(|c| c.id).collect();
+        let mut o = String::new();
+        for r in l.rows.iter().filter(|r| l.sel.contains(&r.key)) {
+            let v: Vec<String> = ids.iter().map(|&i| self.any_cell(r, i, s).text.into_owned()).collect();
+            o += &v.join("\t");
+            o += "\r\n";
+        }
+        o.trim_end().into()
+    }
+    fn net_details(&mut self) {
+        let Some(s) = &self.snap else { return };
+        let mut b: Vec<String> = Vec::new();
+        for n in &s.perf.nets {
+            let u = |v: f64| if n.link > 0 { format!("{:.2}%", v / n.link as f64 * 100.0) } else { "0%".into() };
+            let iv = n.interval;
+            b.push(format!("{} ({})", n.alias, n.adapter));
+            for (l, v) in [
+                ("Network utilization", u(n.send.max(n.recv))),
+                ("Link speed", bits(n.link as f64)),
+                ("State", if n.up { "Connected".into() } else { "Disconnected".into() }),
+                ("Bytes sent throughput", u(n.send)),
+                ("Bytes received throughput", u(n.recv)),
+                ("Bytes sent", commas(n.bytes.0)),
+                ("Bytes received", commas(n.bytes.1)),
+                ("Bytes", commas(n.bytes.0 + n.bytes.1)),
+                ("Bytes sent per interval", commas(iv[0])),
+                ("Bytes received per interval", commas(iv[1])),
+                ("Bytes per interval", commas(iv[0] + iv[1])),
+                ("Unicasts sent", commas(n.pkts.0)),
+                ("Unicasts received", commas(n.pkts.1)),
+                ("Unicasts", commas(n.pkts.0 + n.pkts.1)),
+                ("Unicasts sent per interval", commas(iv[2])),
+                ("Unicasts received per interval", commas(iv[3])),
+                ("Unicasts per interval", commas(iv[2] + iv[3])),
+                ("Nonunicasts sent", commas(n.nuc.0)),
+                ("Nonunicasts received", commas(n.nuc.1)),
+                ("Nonunicasts", commas(n.nuc.0 + n.nuc.1)),
+                ("Nonunicasts sent per interval", commas(iv[4])),
+                ("Nonunicasts received per interval", commas(iv[5])),
+                ("Nonunicasts per interval", commas(iv[4] + iv[5])),
+            ] {
+                b.push(format!("    {l}:  {v}"));
+            }
+        }
+        let mut d = Dialog::info("Network details", &[]);
+        d.lines = b;
+        d.width = 540;
+        self.show_dialog(d);
+    }
+    pub fn save(&mut self) {
+        self.dirty = false;
+        self.st.save();
+    }
+    pub fn autosave(&mut self) {
+        if self.dirty {
+            self.save();
+        }
+    }
+    pub fn load_app_icon(&mut self) {
+        let px = self.icon_px;
+        self.app_icon = crate::sys::icons::own(crate::sys::icons::tm::APP, px);
+    }
+    pub fn needs_tick(&self) -> bool {
+        self.dlg.as_ref().is_some_and(|d| d.busy)
+    }
+    pub fn text_focus(&self) -> bool {
+        self.search.focus || self.dlg.as_ref().is_some_and(|d| d.inputs.iter().any(|i| i.1.focus))
+    }
+    pub fn set_open_all(&mut self) {
+        self.cmd(Cmd::ExpandAll);
+    }
+}
+type PCWSTR_ = windows::core::PCWSTR;
+fn cx_th(t: &Theme) -> &Theme {
+    t
+}
+#[allow(unused_imports)]
+use model as _;

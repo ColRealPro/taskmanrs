@@ -1,0 +1,151 @@
+//! Exercises the real system calls against processes these tests start themselves.
+use crate::sys::procs::*;
+use crate::sys::*;
+use std::os::windows::process::CommandExt;
+use std::process::{Child, Command};
+use windows::Win32::System::Threading::*;
+
+struct Sleeper(Child);
+impl Sleeper {
+    fn new() -> Sleeper {
+        Sleeper(Command::new("ping").args(["-n", "60", "127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000 | NORMAL_PRIORITY_CLASS.0).spawn().unwrap())
+    }
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+impl Drop for Sleeper {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+fn find(pid: u32) -> Option<Proc> {
+    Sampler::new().sample(0.0, 0.0).into_iter().find(|p| p.pid == pid)
+}
+
+#[test]
+fn sees_and_kills_a_process() {
+    let mut s = Sleeper::new();
+    let p = find(s.pid()).expect("child is listed");
+    assert_eq!(p.st.image.to_lowercase(), "ping.exe");
+    assert_eq!(p.ppid, std::process::id());
+    assert!(p.st.path.to_lowercase().ends_with("\\ping.exe") && p.st.path.as_bytes()[1] == b':', "{}", p.st.path);
+    assert!(p.st.cmdline().contains("127.0.0.1"));
+    assert!(!actions::critical(s.pid()));
+    actions::kill(s.pid()).unwrap();
+    assert!(!s.0.wait().unwrap().success());
+    assert!(find(s.pid()).is_none());
+}
+#[test]
+fn priority_and_efficiency_mode() {
+    let s = Sleeper::new();
+    assert_eq!(actions::priority(s.pid()), NORMAL_PRIORITY_CLASS.0);
+    actions::set_priority(s.pid(), BELOW_NORMAL_PRIORITY_CLASS).unwrap();
+    assert_eq!(actions::priority(s.pid()), BELOW_NORMAL_PRIORITY_CLASS.0);
+    actions::set_eco(s.pid(), true).unwrap();
+    assert!(find(s.pid()).unwrap().eco);
+    assert_eq!(actions::priority(s.pid()), IDLE_PRIORITY_CLASS.0);
+    actions::set_eco(s.pid(), false).unwrap();
+    assert!(!find(s.pid()).unwrap().eco);
+}
+#[test]
+fn affinity() {
+    let s = Sleeper::new();
+    let (_, m, sys) = actions::affinity(s.pid()).unwrap();
+    assert_eq!(m, sys);
+    actions::set_affinity(s.pid(), 1).unwrap();
+    assert_eq!(actions::affinity(s.pid()).unwrap().1, 1);
+}
+#[test]
+fn memory_dump_is_a_minidump() {
+    let s = Sleeper::new();
+    let p = actions::dump(s.pid(), "taskmanrs-test-ping.exe").unwrap();
+    let b = std::fs::read(&p).unwrap();
+    std::fs::remove_file(&p).unwrap();
+    assert_eq!(&b[..4], b"MDMP");
+}
+#[test]
+fn wait_chain_finds_the_mutex_owner() {
+    unsafe {
+        let m = CreateMutexW(None, true, None).unwrap();
+        let (raw, owner, me) = (m.0 as isize, GetCurrentThreadId(), std::process::id());
+        let t = std::thread::spawn(move || {
+            let m = windows::Win32::Foundation::HANDLE(raw as _);
+            WaitForSingleObject(m, 10_000);
+            let _ = ReleaseMutex(m);
+        });
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        let v = actions::wait_chain(me);
+        ReleaseMutex(m).unwrap();
+        t.join().unwrap();
+        assert!(v.iter().any(|n| n.chain.contains(&(me, owner))));
+    }
+    // An idle process has nothing to report.
+    assert!(actions::wait_chain(Sleeper::new().pid()).is_empty());
+}
+#[test]
+fn startup_entry_round_trip() {
+    use util::*;
+    use windows::Win32::System::Registry::*;
+    const RUN: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+    const OK: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
+    const NAME: &str = "taskmanrs-selftest";
+    struct Clean;
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            for k in [RUN, OK] {
+                let (k, n) = (wide(k), wide(NAME));
+                unsafe {
+                    let _ = RegDeleteKeyValueW(HKEY_CURRENT_USER, windows::core::PCWSTR(k.as_ptr()), windows::core::PCWSTR(n.as_ptr()));
+                }
+            }
+        }
+    }
+    let _c = Clean;
+    let cmd: Vec<u8> = wide("\"C:\\Windows\\System32\\PING.EXE\" 127.0.0.1").iter().flat_map(|c| c.to_le_bytes()).collect();
+    Key::create(HKEY_CURRENT_USER, RUN).unwrap().set(NAME, REG_SZ, &cmd).unwrap();
+    let get = || startup::list().into_iter().find(|i| i.command.contains("PING.EXE\" 127.0.0.1")).expect("listed");
+    assert!(get().enabled);
+    startup::set_enabled(&get(), false).unwrap();
+    assert!(!get().enabled && get().disabled_time > 0);
+    startup::set_enabled(&get(), true).unwrap();
+    assert!(get().enabled);
+}
+#[test]
+fn services_sessions_and_performance() {
+    let v = services::Services::default().list();
+    let rpc = v.iter().find(|s| s.name.eq_ignore_ascii_case("RpcSs")).unwrap();
+    assert!(rpc.state == 4 && rpc.pid != 0 && !rpc.display.is_empty());
+    assert!(users::list().iter().any(|u| u.id == users::current()));
+    let mut p = perf::Perf::default();
+    perf::statics(&mut p);
+    let mut s = perf::PerfSampler::new();
+    for _ in 0..3 {
+        s.cpu(&mut p);
+        s.mem(&mut p);
+        s.rest(&mut p);
+        std::thread::sleep(std::time::Duration::from_millis(150));
+    }
+    assert!(p.cpu.util >= 0.0 && p.cpu.util <= 100.0 && p.cpu.procs > 10);
+    assert!(p.mem.in_use > 0 && p.mem.in_use < p.mem.total);
+    assert!(!p.disks.is_empty());
+}
+/// The lock is process-wide, so it runs in a child copy of this test binary.
+#[test]
+fn lock_refuses_other_processes() {
+    if std::env::var_os("TASKMANRS_LOCK_CHILD").is_none() {
+        let s = Command::new(std::env::current_exe().unwrap()).args(["--exact", "tests::lock_refuses_other_processes"]).env("TASKMANRS_LOCK_CHILD", "1").creation_flags(0x0800_0000).status().unwrap();
+        assert!(s.success());
+        return;
+    }
+    let (mine, other) = (Sleeper::new(), Sleeper::new());
+    util::lock_to(vec![mine.pid()]);
+    assert_eq!(actions::kill(other.pid()), Err(5));
+    assert_eq!(actions::set_eco(other.pid(), true), Err(5));
+    assert_eq!(actions::set_priority(other.pid(), BELOW_NORMAL_PRIORITY_CLASS), Err(5));
+    assert_eq!(actions::set_affinity(other.pid(), 1), Err(5));
+    assert_eq!(actions::spawn("ping.exe"), Err(5));
+    assert!(find(other.pid()).is_some());
+    actions::kill(mine.pid()).unwrap();
+}
