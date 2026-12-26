@@ -419,10 +419,10 @@ pub fn wait_chain(pid: u32) -> Vec<WaitNode> {
         }
         let mut p = base;
         loop {
-            let i = &*(p as *const ProcInfo);
+            let i = &(p as *const ProcInfo).read_unaligned();
             if i.pid == pid as usize {
                 for k in 0..i.threads as usize {
-                    let t = &*(p.add(size_of::<ProcInfo>() + k * size_of::<ThreadInfo>()) as *const ThreadInfo);
+                    let t = &(p.add(size_of::<ProcInfo>() + k * size_of::<ThreadInfo>()) as *const ThreadInfo).read_unaligned();
                     let mut nodes: [WAITCHAIN_NODE_INFO; 16] = std::mem::zeroed();
                     let (mut n, mut cyc) = (16u32, windows::core::BOOL(0));
                     if GetThreadWaitChain(s, None, WAIT_CHAIN_THREAD_OPTIONS(7), t.tid as u32, &mut n, nodes.as_mut_ptr(), &mut cyc).is_err() {

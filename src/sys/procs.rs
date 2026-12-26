@@ -367,7 +367,7 @@ impl Sampler {
             crate::mark("    list from the kernel");
             let (mut pids, mut p) = (Vec::new(), base);
             loop {
-                let i = unsafe { &*(p as *const ProcInfo) };
+                let i = unsafe { &(p as *const ProcInfo).read_unaligned() };
                 if i.pid as u32 > 4 {
                     pids.push(i.pid as u32);
                 }
@@ -385,7 +385,8 @@ impl Sampler {
         let mut sum = 0.0;
         loop {
             // SAFETY: the kernel fills a chain of ProcInfo records linked by `next`.
-            let i = unsafe { &*(p as *const ProcInfo) };
+            // The full class packs them, so they need not be aligned.
+            let i = unsafe { &(p as *const ProcInfo).read_unaligned() };
             let pid = i.pid as u32;
             let stale = self.entries.get(&pid).is_some_and(|e| e.st.create != i.create);
             if stale {
@@ -394,6 +395,10 @@ impl Sampler {
             let fresh = !self.entries.contains_key(&pid);
             if fresh {
                 let mut image = unsafe { i.name.get() };
+                // The full class gives the whole path.
+                if let Some(n) = image.rfind('\\') {
+                    image.drain(..=n);
+                }
                 let mut path = String::new();
                 let early = opened.remove(&pid);
                 match pid {
@@ -422,14 +427,14 @@ impl Sampler {
             let tsz = if full { EXT_THREAD } else { size_of::<ThreadInfo>() };
             let (mut waiting, n) = (i.threads > 0, i.threads as usize);
             for k in 0..n {
-                let t = unsafe { &*(p.add(th + k * tsz) as *const ThreadInfo) };
+                let t = unsafe { &(p.add(th + k * tsz) as *const ThreadInfo).read_unaligned() };
                 if t.state != 5 || t.reason != 5 {
                     waiting = false;
                     break;
                 }
             }
             let disk = if full {
-                let d = unsafe { &*(p.add(th + n * tsz) as *const [u64; 2]) };
+                let d = unsafe { (p.add(th + n * tsz) as *const [u64; 2]).read_unaligned() };
                 d[0] + d[1]
             } else {
                 (i.io[3] + i.io[4]) as u64
@@ -490,7 +495,7 @@ impl Sampler {
                 hung: false,
                 eco: throttled == Some(true) && i.base_prio <= 4,
                 throttled,
-                job: if full && (i.next as usize) >= th + n * tsz + 356 { unsafe { *(p.add(th + n * tsz + 352) as *const u32) } } else { 0 },
+                job: if full && (i.next as usize) >= th + n * tsz + 356 { unsafe { (p.add(th + n * tsz + 352) as *const u32).read_unaligned() } } else { 0 },
                 st: e.st.clone(),
             });
             (e.cpu, e.cycles, e.disk, e.net, e.ws, e.faults, e.throttled) = (cpu, i.cycles, disk, net, ws, i.faults, throttled);
