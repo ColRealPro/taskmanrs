@@ -123,8 +123,7 @@ pub fn load(gen: u32, reset: i64, e: &Arc<Engine>, px: i32) {
 }
 /// \Device\HarddiskVolume3\... with its drive letter.
 fn dos_path(raw: &str, devs: &[(String, String)]) -> String {
-    let low = raw.to_lowercase();
-    devs.iter().find(|(d, _)| low.starts_with(&format!("{}\\", d.to_lowercase()))).map_or(raw.to_string(), |(d, l)| format!("{l}{}", &raw[d.len()..]))
+    devs.iter().find_map(|(d, l)| Some(format!("{l}{}", below(raw, d)?))).unwrap_or_else(|| raw.to_string())
 }
 fn resolve(packaged: bool, raw: &str, path: &str, file: &Entry, e: &Engine, px: i32) -> HistItem {
     let gone = || HistItem { id: "?".into(), name: "Uninstalled processes".into(), ..Default::default() };

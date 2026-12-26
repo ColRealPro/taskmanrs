@@ -110,7 +110,7 @@ fn resample(w: usize, h: usize, v: &[u32], px: i32) -> Pix {
     out.into()
 }
 
-fn png(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
+pub fn png(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     if b.get(..8)? != b"\x89PNG\r\n\x1a\n" {
         return None;
     }
@@ -121,8 +121,9 @@ fn png(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
         let d = b.get(o + 8..o + 8 + l)?;
         match &b[o + 4..o + 8] {
             b"IHDR" => {
-                (w, h, depth, ct) = (be(o + 8)?, be(o + 12)?, d[8], d[9]);
-                if d[12] != 0 || w == 0 || h == 0 || w > 2048 || h > 2048 {
+                (w, h, depth, ct) = (be(o + 8)?, be(o + 12)?, *d.get(8)?, *d.get(9)?);
+                let known = match ct { 0 => matches!(depth, 1 | 2 | 4 | 8 | 16), 3 => matches!(depth, 1 | 2 | 4 | 8), 2 | 4 | 6 => matches!(depth, 8 | 16), _ => false };
+                if !known || *d.get(12)? != 0 || w == 0 || h == 0 || w > 2048 || h > 2048 {
                     return None;
                 }
             }
@@ -133,6 +134,9 @@ fn png(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
             _ => {}
         }
         o += 12 + l;
+    }
+    if w == 0 {
+        return None;
     }
     let ch = match ct { 0 | 3 => 1, 2 => 3, 4 => 2, 6 => 4, _ => return None };
     let bpp = (ch * depth as usize).div_ceil(8);
@@ -196,7 +200,7 @@ fn png(b: &[u8]) -> Option<(usize, usize, Vec<u32>)> {
     Some((w, h, out))
 }
 
-/// Minimal DEFLATE decoder.
+/// Minimal DEFLATE decoder. Stops at `cap` bytes, however much more there is.
 fn inflate(b: &[u8], cap: usize) -> Option<Vec<u8>> {
     struct Bits<'a>(&'a [u8], usize, u32, u32);
     impl Bits<'_> {
@@ -252,6 +256,9 @@ fn inflate(b: &[u8], cap: usize) -> Option<Vec<u8>> {
     let mut s = Bits(b, 0, 0, 0);
     let mut out: Vec<u8> = Vec::with_capacity(cap);
     loop {
+        if out.len() >= cap {
+            return Some(out);
+        }
         let last = s.get(1)?;
         let (lit, dist) = match s.get(2)? {
             0 => {
@@ -303,7 +310,7 @@ fn inflate(b: &[u8], cap: usize) -> Option<Vec<u8>> {
             }
             _ => return None,
         };
-        loop {
+        while out.len() < cap {
             let c = lit.dec(&mut s)? as usize;
             if c < 256 {
                 out.push(c as u8);

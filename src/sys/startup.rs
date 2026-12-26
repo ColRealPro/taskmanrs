@@ -230,8 +230,11 @@ fn costs() -> HashMap<String, (u64, u64)> {
 }
 
 /// Pull the local target out of a shell link without instantiating COM.
-pub fn resolve_lnk(p: &str) -> Option<String> {
-    let b = std::fs::read(p).ok()?;
+fn resolve_lnk(p: &str) -> Option<String> {
+    lnk_target(&std::fs::read(p).ok()?)
+}
+/// None for anything that is not a whole link to a local file.
+pub fn lnk_target(b: &[u8]) -> Option<String> {
     let u32_ = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()) as usize);
     let u16_ = |o: usize| b.get(o..o + 2).map(|x| u16::from_le_bytes(x.try_into().unwrap()) as usize);
     if u32_(0)? != 0x4c {
@@ -254,8 +257,8 @@ pub fn resolve_lnk(p: &str) -> Option<String> {
                 }
             }
             let s = o + u32_(o + 0x10)?;
-            let e = b[s..].iter().position(|c| *c == 0)?;
-            return Some(String::from_utf8_lossy(&b[s..s + e]).into_owned());
+            let t = b.get(s..)?.split(|c| *c == 0).next()?;
+            return Some(String::from_utf8_lossy(t).into_owned());
         }
     }
     None

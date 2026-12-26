@@ -173,7 +173,7 @@ pub fn start_name(path: &str) -> Option<String> {
         ("%ProgramW6432%", "{6D809377-6AF0-444B-8957-A3773F02200E}"),
     ]
     .iter()
-    .find_map(|(d, g)| low.strip_prefix(&expand(d).to_lowercase()).filter(|r| r.starts_with('\\')).map(|r| format!("{g}{}", &path[path.len() - r.len()..])))
+    .find_map(|(d, g)| below(path, &expand(d)).map(|r| format!("{g}{r}")))
     .unwrap_or_else(|| path.to_string());
     let w = wide(&format!("shell:AppsFolder\\{id}"));
     unsafe {

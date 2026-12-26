@@ -123,6 +123,13 @@ impl Key {
     }
 }
 
+/// What follows the folder `dir` in `path`, from the backslash on. Compares without
+/// changing case first, which can change how long a text is.
+pub fn below<'a>(path: &'a str, dir: &str) -> Option<&'a str> {
+    let (head, rest) = path.split_at_checked(dir.len())?;
+    (head.eq_ignore_ascii_case(dir) && rest.starts_with('\\')).then_some(rest)
+}
+
 pub fn expand(s: &str) -> String {
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     if !s.contains('%') {
