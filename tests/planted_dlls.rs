@@ -19,14 +19,21 @@ fn only_windows_own_dlls_are_loaded() {
     }
     let n = names.iter().filter(|n| fs::copy(sys.join(n), dir.join(n)).is_ok()).count();
     assert!(n > 10, "only {n}");
-    let mut p = Command::new(&exe).args(["--noactivate", "--exit", "15000"]).current_dir(&dir).creation_flags(0x0800_0000).spawn().unwrap();
-    sleep(Duration::from_secs(4));
+    let mut p = Command::new(&exe).args(["--noactivate", "--exit", "90000"]).current_dir(&dir).creation_flags(0x0800_0000).spawn().unwrap();
     let q = format!("(Get-Process -Id {}).Modules.FileName", p.id());
-    let out = Command::new("powershell").args(["-NoProfile", "-Command", &q]).creation_flags(0x0800_0000).output().unwrap();
+    let mut all = String::new();
+    // A slow computer may need longer than this to get everything loaded.
+    for _ in 0..8 {
+        sleep(Duration::from_secs(4));
+        let out = Command::new("powershell").args(["-NoProfile", "-Command", &q]).creation_flags(0x0800_0000).output().unwrap();
+        all = String::from_utf8_lossy(&out.stdout).to_lowercase();
+        if all.contains("dwrite.dll") && all.contains("dwmapi.dll") {
+            break;
+        }
+    }
     let _ = p.kill();
     let _ = p.wait();
     let _ = fs::remove_dir_all(&dir);
-    let all = String::from_utf8_lossy(&out.stdout).to_lowercase();
     let own: Vec<&str> = all.lines().filter(|l| l.contains("taskmanrs-planted-")).collect();
     assert!(all.contains("dwrite.dll") && all.contains("dwmapi.dll"), "{all}");
     assert!(own.len() == 1 && own[0].ends_with("taskmanrs.exe"), "{own:?}");

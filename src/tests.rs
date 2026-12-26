@@ -193,10 +193,17 @@ fn a_process_tree_is_only_its_own() {
     assert!(f2.len() > 3 && *f2.last().unwrap() == own);
     for w in f {
         let r = actions::kill(w);
-        assert!(matches!(r, Ok(()) | Err(87 | 5)), "{r:?}");
+        // Its console window may have closed by itself by now, the two that matter have not.
+        assert!(r.is_ok() || w != me && w != ping && matches!(r, Err(87 | 5)), "{r:?}");
     }
     let _ = top.0.wait();
-    assert!(find(ping.pid).is_none() && find(other.pid()).is_some());
+    // Windows only starts ending a process when asked to; it is listed until that is done.
+    let t = std::time::Instant::now();
+    while find(ping.pid).is_some_and(|p| actions::Who::of(&p) == ping) {
+        assert!(t.elapsed().as_secs() < 10, "still there");
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    assert!(find(other.pid()).is_some());
 }
 /// Shortcuts and pictures come from other programs and may be damaged; that must
 /// never end this one.
