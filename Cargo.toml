@@ -2,6 +2,7 @@
 name = "taskmanrs"
 version = "0.1.0"
 edition = "2021"
+license = "MIT"
 description = "A native, instant-launch reimplementation of the Windows 11 Task Manager"
 build = "build.rs"
 
