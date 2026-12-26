@@ -385,7 +385,17 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 let mut ps = PAINTSTRUCT::default();
                 let dc = BeginPaint(h, &mut ps);
                 let r = ps.rcPaint;
-                with(|a| a.paint(dc, Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top)));
+                // Resized by another program, a window has to paint before its WM_SIZE arrives.
+                let mut c = RECT::default();
+                let _ = GetClientRect(h, &mut c);
+                with(|a| {
+                    if c.right > 0 && c.bottom > 0 && (c.right, c.bottom) != (a.w, a.h) {
+                        SIZE.set((c.right, c.bottom));
+                        a.resize(c.right, c.bottom);
+                        a.inv();
+                    }
+                    a.paint(dc, Rect::new(r.left, r.top, r.right - r.left, r.bottom - r.top));
+                });
                 let _ = EndPaint(h, &ps);
                 return LRESULT(0);
             }
