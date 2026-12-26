@@ -14,6 +14,9 @@ impl Sleeper {
     fn pid(&self) -> u32 {
         self.0.id()
     }
+    fn who(&self) -> actions::Who {
+        actions::Who::of(&find(self.pid()).unwrap())
+    }
 }
 impl Drop for Sleeper {
     fn drop(&mut self) {
@@ -34,7 +37,7 @@ fn sees_and_kills_a_process() {
     assert!(p.st.path.to_lowercase().ends_with("\\ping.exe") && p.st.path.as_bytes()[1] == b':', "{}", p.st.path);
     assert!(p.st.cmdline().contains("127.0.0.1"));
     assert!(!actions::critical(s.pid()));
-    actions::kill(s.pid()).unwrap();
+    actions::kill(s.who()).unwrap();
     assert!(!s.0.wait().unwrap().success());
     assert!(find(s.pid()).is_none());
 }
@@ -42,12 +45,12 @@ fn sees_and_kills_a_process() {
 fn priority_and_efficiency_mode() {
     let s = Sleeper::new();
     assert_eq!(actions::priority(s.pid()), NORMAL_PRIORITY_CLASS.0);
-    actions::set_priority(s.pid(), BELOW_NORMAL_PRIORITY_CLASS).unwrap();
+    actions::set_priority(s.who(), BELOW_NORMAL_PRIORITY_CLASS).unwrap();
     assert_eq!(actions::priority(s.pid()), BELOW_NORMAL_PRIORITY_CLASS.0);
-    actions::set_eco(s.pid(), true).unwrap();
+    actions::set_eco(s.who(), true).unwrap();
     assert!(find(s.pid()).unwrap().eco);
     assert_eq!(actions::priority(s.pid()), IDLE_PRIORITY_CLASS.0);
-    actions::set_eco(s.pid(), false).unwrap();
+    actions::set_eco(s.who(), false).unwrap();
     assert!(!find(s.pid()).unwrap().eco);
 }
 #[test]
@@ -55,13 +58,13 @@ fn affinity() {
     let s = Sleeper::new();
     let (_, m, sys) = actions::affinity(s.pid()).unwrap();
     assert_eq!(m, sys);
-    actions::set_affinity(s.pid(), 1).unwrap();
+    actions::set_affinity(s.who(), 1).unwrap();
     assert_eq!(actions::affinity(s.pid()).unwrap().1, 1);
 }
 #[test]
 fn memory_dump_is_a_minidump() {
     let s = Sleeper::new();
-    let p = actions::dump(s.pid(), "taskmanrs-test-ping.exe").unwrap();
+    let p = actions::dump(s.who(), "taskmanrs-test-ping.exe").unwrap();
     let b = std::fs::read(&p).unwrap();
     std::fs::remove_file(&p).unwrap();
     assert_eq!(&b[..4], b"MDMP");
@@ -142,13 +145,126 @@ fn lock_refuses_other_processes() {
     }
     let (mine, other) = (Sleeper::new(), Sleeper::new());
     util::lock_to(vec![mine.pid()]);
-    assert_eq!(actions::kill(other.pid()), Err(5));
-    assert_eq!(actions::set_eco(other.pid(), true), Err(5));
-    assert_eq!(actions::set_priority(other.pid(), BELOW_NORMAL_PRIORITY_CLASS), Err(5));
-    assert_eq!(actions::set_affinity(other.pid(), 1), Err(5));
+    assert_eq!(actions::kill(other.who()), Err(5));
+    assert_eq!(actions::set_eco(other.who(), true), Err(5));
+    assert_eq!(actions::set_priority(other.who(), BELOW_NORMAL_PRIORITY_CLASS), Err(5));
+    assert_eq!(actions::set_affinity(other.who(), 1), Err(5));
     assert_eq!(actions::spawn("ping.exe"), Err(5));
     assert!(find(other.pid()).is_some());
-    actions::kill(mine.pid()).unwrap();
+    actions::kill(mine.who()).unwrap();
+}
+/// Windows reuses the numbers of processes that ended.
+#[test]
+fn a_reused_number_is_left_alone() {
+    let s = Sleeper::new();
+    let now = s.who();
+    let gone = actions::Who { born: now.born - 1, ..now };
+    assert_eq!(actions::kill(gone), Err(87));
+    assert_eq!(actions::set_eco(gone, true), Err(87));
+    assert_eq!(actions::set_priority(gone, IDLE_PRIORITY_CLASS), Err(87));
+    assert_eq!(actions::set_affinity(gone, 1), Err(87));
+    assert_eq!(actions::set_virtualization(gone, true), Err(87));
+    assert_eq!(actions::dump(gone, "taskmanrs-test-gone.exe"), Err(87));
+    assert!(find(s.pid()).is_some_and(|p| !p.eco));
+    assert_eq!(actions::priority(s.pid()), NORMAL_PRIORITY_CLASS.0);
+}
+#[test]
+fn a_process_tree_is_only_its_own() {
+    let mut top = Sleeper(Command::new("cmd").args(["/c", "ping -n 60 127.0.0.1"]).stdout(std::process::Stdio::null()).creation_flags(0x0800_0000).spawn().unwrap());
+    let other = Sleeper::new();
+    let t = std::time::Instant::now();
+    let (all, me, ping) = loop {
+        let v = Sampler::new().sample(0.0, 0.0, false);
+        let ping = v.iter().find(|p| p.ppid == top.pid() && p.st.image.eq_ignore_ascii_case("ping.exe")).map(actions::Who::of);
+        if let Some(ping) = ping {
+            break (v, top.who(), ping);
+        }
+        assert!(t.elapsed().as_secs() < 10);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let f = actions::family(&all, &[me]);
+    assert!(f[0] == me && f.contains(&ping) && !f.iter().any(|w| w.pid == other.pid()));
+    // Children of whatever has the number now are not those of the one that ended.
+    let gone = actions::Who { born: me.born - 1, ..me };
+    assert_eq!(actions::family(&all, &[gone]), [gone]);
+    // This program ends itself last.
+    let own = actions::Who::of(all.iter().find(|p| p.pid == std::process::id()).unwrap());
+    let f2 = actions::family(&all, &[own]);
+    assert!(f2.len() > 3 && *f2.last().unwrap() == own);
+    for w in f {
+        let r = actions::kill(w);
+        assert!(matches!(r, Ok(()) | Err(87 | 5)), "{r:?}");
+    }
+    let _ = top.0.wait();
+    assert!(find(ping.pid).is_none() && find(other.pid()).is_some());
+}
+/// Shortcuts and pictures come from other programs and may be damaged; that must
+/// never end this one.
+#[test]
+fn damaged_files_are_refused() {
+    // A link with its target at 0x4c + 0x1c.
+    let mut lnk = vec![0u8; 0x4c];
+    lnk[0] = 0x4c;
+    lnk[0x14] = 2;
+    for v in [0x1c + 9u32, 0x1c, 1, 0, 0x1c, 0, 0] {
+        lnk.extend(v.to_le_bytes());
+    }
+    lnk.extend(b"C:\\a.exe\0");
+    assert_eq!(startup::lnk_target(&lnk).as_deref(), Some("C:\\a.exe"));
+    let mut far = lnk.clone();
+    far[0x4c + 0x10..0x4c + 0x14].copy_from_slice(&u32::MAX.to_le_bytes());
+    assert_eq!(startup::lnk_target(&far), None);
+
+    let part = |n: &[u8], d: &[u8]| [&(d.len() as u32).to_be_bytes()[..], n, d, &[0; 4]].concat();
+    let of = |wide: u8, depth: u8, kind: u8, z: &[u8]| [&b"\x89PNG\r\n\x1a\n"[..], &part(b"IHDR", &[0, 0, 0, wide, 0, 0, 0, wide, depth, kind, 0, 0, 0]), &part(b"PLTE", &[9; 48]), &part(b"IDAT", z), &part(b"IEND", &[])].concat();
+    let png = |depth, kind, z: &[u8]| of(4, depth, kind, z);
+    let raw = [[4u8, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]; 4].concat();
+    let stored = [&[0x78, 1, 1, raw.len() as u8, 0, !(raw.len() as u8), 255][..], &raw].concat();
+    // From zlib: the first with its built-in codes, the second (16 x 16) with codes of its own.
+    let fixed = b"\x78\x01\x63\x60\xa0\x1c\0\0\0\x44\0\x01";
+    let own = b"\x78\x01\x05\xc1\xb1\x01\0\0\x08\xc3\x20\x36\xdf\xee\xe7\x11\xd0\x71\x71\x37\x18\xa4\xdb\x76\x82\xd3\xda\x9a\x44\x14\x77\x32\xb2\x61\x45\xc0\x8a\xca\x76\xd3\x68\x95\x65\x74\xa9\x43\x5d\x49\xa9\x21\xc9\x48\x8e\x5c\x90\x24\xab\x6b\x6d\x06\x37\xae\x08\x18\x47\x8c\xe4\x04\xc4\x4d\x34\x17\xe0\x70\x49\x5b\xa5\xf1\x2a\x59\x5d\x5e";
+    let good = [png(8, 6, &stored), png(8, 6, fixed), of(16, 8, 0, own), png(4, 3, &stored), png(1, 0, &stored), png(16, 0, &stored)];
+    for g in &good {
+        let (w, h, px) = crate::sys::icons::png(g).unwrap();
+        assert_eq!(px.len(), w * h);
+    }
+    // Cut off anywhere, with a short header, and in ways no picture is stored.
+    for g in &good {
+        (0..g.len()).for_each(|n| drop(crate::sys::icons::png(&g[..n])));
+    }
+    assert!(crate::sys::icons::png(&[&good[0][..8], &part(b"IHDR", &[0, 0, 0, 4, 0, 0, 0, 4])].concat()).is_none());
+    for d in 0..=255 {
+        for k in 0..8 {
+            crate::sys::icons::png(&png(d, k, &stored));
+        }
+    }
+    let mut s = 0x9E37_79B9_7F4A_7C15u64;
+    let mut rnd = move |n: usize| {
+        s ^= s << 13;
+        s ^= s >> 7;
+        s ^= s << 17;
+        s as usize % n
+    };
+    for i in 0..60_000 {
+        let mut b = if i % 3 == 0 { lnk.clone() } else { good[i % good.len()].clone() };
+        for _ in 0..1 + rnd(4) {
+            let at = rnd(b.len());
+            b[at] = [0, 1, 255, rnd(256) as u8][rnd(4)];
+        }
+        if i % 3 == 0 { drop(startup::lnk_target(&b)) } else { drop(crate::sys::icons::png(&b)) }
+    }
+}
+#[test]
+fn paths_are_split_where_the_folder_ends() {
+    use util::below;
+    assert_eq!(below("c:\\WINDOWS\\x\\\u{130}.exe", "C:\\Windows"), Some("\\x\\\u{130}.exe"));
+    assert_eq!((below("C:\\Windows2\\x", "C:\\Windows"), below("C:\\W", "C:\\Windows"), below("C:\\Window\u{130}\\x", "C:\\Windows")), (None, None, None));
+    // Its lower case is longer.
+    let p = format!("{}\\\u{130}\u{1e9e}\u{1e9e}\u{1e9e}\\none.exe", expand_windows());
+    let _ = packages::start_name(&p);
+}
+fn expand_windows() -> String {
+    util::expand("%SystemRoot%")
 }
 /// Same code as the real thing, against scratch keys and a scratch folder.
 #[test]

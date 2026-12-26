@@ -9,6 +9,7 @@ use crate::menu::{Menu, MI};
 use crate::model::{self, *};
 use crate::perfpage::*;
 use crate::settings::*;
+use crate::sys::actions::Who;
 use crate::sys::procs::*;
 use crate::sys::services::Ctl;
 use crate::sys::{actions, replace, services, startup, users, util::*};
@@ -85,8 +86,8 @@ enum Tab {
 /// Settings page elements, top to bottom.
 enum SE {
     Head(&'static str),
-    /// `open` is set for expanders, `side` is what the combo box or button on the right says
-    Card { id: u8, glyph: &'static str, title: &'static str, desc: Vec<String>, open: Option<bool>, side: &'static str },
+    /// `open` is set for expanders, `side` is what the combo box or button at `at` says
+    Card { id: u8, glyph: &'static str, title: &'static str, desc: Vec<String>, open: Option<bool>, side: &'static str, at: Rect },
     Check(u8, &'static str, &'static str),
     /// Bottom edge of an expander starting at this y
     End(i32),
@@ -243,8 +244,8 @@ struct Button {
 /// Where a command is aimed.
 #[derive(Clone)]
 pub struct Target {
-    pub pids: Vec<u32>,
-    pub pid: u32,
+    pub all: Vec<Who>,
+    pub who: Who,
     pub name: String,
     pub image: String,
     pub path: String,
@@ -257,6 +258,20 @@ pub struct Target {
     pub kind: u8,
 }
 
+/// The text engine, handed to whatever is being drawn and back afterwards.
+pub struct Lent(Option<Box<Text>>);
+impl std::ops::Deref for Lent {
+    type Target = Text;
+    fn deref(&self) -> &Text {
+        self.0.as_ref().expect("text engine in use")
+    }
+}
+impl std::ops::DerefMut for Lent {
+    fn deref_mut(&mut self) -> &mut Text {
+        self.0.as_mut().expect("text engine in use")
+    }
+}
+
 pub type Modal = Box<dyn FnOnce(HWND)>;
 
 pub struct App {
@@ -264,7 +279,7 @@ pub struct App {
     pub eng: Arc<Engine>,
     pub st: Settings,
     pub th: Theme,
-    pub tx: Text,
+    pub tx: Lent,
     pub s: f32,
     pub w: i32,
     pub h: i32,
@@ -329,7 +344,7 @@ const TOP: i32 = 52;
 
 impl App {
     pub fn new(eng: Arc<Engine>, st: Settings, page: Page, s: f32) -> App {
-        let tx = Text::new(s).expect("DirectWrite");
+        let tx = Lent(Some(Box::new(Text::new(s).expect("DirectWrite"))));
         let th = Theme::load(st.theme);
         let lists = [
             List::new("processes", PROC_COLS, true, c::NAME, false, &st),
@@ -742,7 +757,7 @@ impl App {
                 "columns" => self.columns(),
                 "affinity" => self.affinity(),
                 "net" => self.net_details(),
-                "end" => self.end_task(false),
+                "end" => self.end_task(v == "tree"),
                 "dlg" => {
                     // Dialogs that otherwise need something to have happened first
                     let f = "C:\\Temp\\example.DMP".to_string();
@@ -891,7 +906,7 @@ impl App {
         let l = self.list()?;
         let key = *l.sel.last()?;
         let r = *l.rows.iter().find(|r| r.key == key)?;
-        let of = |p: &Proc| Target { pids: vec![p.pid], pid: p.pid, name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, no_eco: eco_denied(p), kind: 1 };
+        let of = |p: &Proc| Target { all: vec![Who::of(p)], who: Who::of(p), name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, no_eco: eco_denied(p), kind: 1 };
         match self.page {
             Page::Processes | Page::Users => {
                 let gi = if self.page == Page::Users {
@@ -915,7 +930,7 @@ impl App {
                 t.kind = g.kind;
                 t.name = g.title.rsplit_once(" (").filter(|x| x.1.trim_end_matches(')').bytes().all(|b| b.is_ascii_digit())).map_or(g.title.as_str(), |x| x.0).to_string();
                 t.eco = g.eco;
-                t.pids = g.procs.iter().rev().filter_map(|&i| s.procs.get(i)).map(|p| p.pid).collect();
+                t.all = g.procs.iter().rev().filter_map(|&i| s.procs.get(i)).map(Who::of).collect();
                 t.hwnd = g.wins.first().map(|w| w.hwnd);
                 if self.page == Page::Processes && r.sub >> 30 == 2 {
                     t.hwnd = g.wins.get(sub).map(|w| w.hwnd);
@@ -928,16 +943,16 @@ impl App {
                 let p = s.procs.get(r.idx as usize).filter(|p| !p.pseudo())?;
                 let mut t = of(p);
                 t.name = p.st.image.clone();
-                t.pids = l.sel.iter().filter_map(|k| l.rows.iter().find(|r| r.key == *k)).filter_map(|r| s.procs.get(r.idx as usize)).filter(|p| !p.pseudo()).map(|p| p.pid).collect();
+                t.all = l.sel.iter().filter_map(|k| l.rows.iter().find(|r| r.key == *k)).filter_map(|r| s.procs.get(r.idx as usize)).filter(|p| !p.pseudo()).map(Who::of).collect();
                 Some(t)
             }
             Page::Startup => {
                 let i = self.start.get(r.idx as usize)?;
-                Some(Target { pids: vec![], pid: 0, name: i.name.clone(), image: i.path.rsplit('\\').next().unwrap_or("").into(), path: i.path.clone(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
+                Some(Target { all: vec![], who: Who::default(), name: i.name.clone(), image: i.path.rsplit('\\').next().unwrap_or("").into(), path: i.path.clone(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
             }
             Page::Services => {
                 let v = s.services.get(r.idx as usize)?;
-                Some(Target { pids: vec![], pid: v.pid, name: v.name.clone(), image: v.display.clone(), path: String::new(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
+                Some(Target { all: vec![], who: Who { pid: v.pid, born: 0 }, name: v.name.clone(), image: v.display.clone(), path: String::new(), hwnd: None, win_only: false, eco: false, no_eco: true, kind: 0 })
             }
             _ => None,
         }
@@ -981,7 +996,7 @@ impl App {
             Page::Processes => {
                 let any = self.snap.is_some();
                 v.push(end(&t));
-                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && !t.no_eco && t.pids.len() == 1)));
+                v.push(b("\u{EC0A}", "Efficiency mode", Cmd::Eco, "Efficiency mode will limit resources used by the process", t.as_ref().is_some_and(|t| !t.win_only && !t.no_eco && t.all.len() == 1)));
                 m.extend([
                     MI::sub("&View", vec![MI::check("&Group by type", Cmd::Group, self.grouped()), MI::item("&Expand all", Cmd::ExpandAll, any), MI::item("&Collapse all", Cmd::CollapseAll, any)]),
                 ]);
@@ -1195,11 +1210,13 @@ impl App {
                     8 => "Replace",
                     _ => "",
                 };
-                let tw = cw - d(70 + 1) - if open.is_some() { d(44) } else { d(32 + 16 + 16) + self.side_w(id, side) };
+                let side_w = self.side_w(id, side);
+                let tw = cw - d(70 + 1) - if open.is_some() { d(44) } else { d(32 + 16 + 16) + side_w };
                 let desc = self.tx.wrap_lines(desc, font::X12, tw.max(d(60)));
                 let h = d((19 + 16 * desc.len() as i32 + if id == 5 { 20 } else { 0 } + 30).max(69));
                 let top = y;
-                v.push((Rect::new(x, y, cw, h), SE::Card { id, glyph, title, desc, open, side }));
+                let at = Rect::new(x + cw - d(33) - side_w, y + (h - d(32) + 1) / 2, side_w, d(32));
+                v.push((Rect::new(x, y, cw, h), SE::Card { id, glyph, title, desc, open, side, at }));
                 y += h;
                 if open == Some(true) {
                     for (i, l, t) in checks {
@@ -1230,10 +1247,6 @@ impl App {
         let w = self.tx.width(t, font::X14).ceil() as i32;
         if id == 8 { w + self.d(24) } else { (w + self.d(50)).max(self.d(130)) }
     }
-    fn side_rect(&mut self, r: Rect, id: u8, t: &str) -> Rect {
-        let w = self.side_w(id, t);
-        Rect::new(r.r() - self.d(33) - w, r.y + (r.h - self.d(32) + 1) / 2, w, self.d(32))
-    }
     /// The installer has got to its next step.
     pub fn swap_step(&mut self, to: usize, ms: isize) {
         if let Some(w) = self.swap.as_mut().filter(|w| w.on) {
@@ -1247,10 +1260,9 @@ impl App {
     /// Moves the bar on; a timer is enough for something this slow.
     pub fn swap_tick(&mut self) -> bool {
         if self.swap.is_some() && self.page == Page::Settings {
-            for (r, e) in self.set_flow() {
-                if let SE::Card { id: 8, side, .. } = e {
-                    let q = self.side_rect(r, 8, side);
-                    self.inv_rect(q);
+            for (_, e) in self.set_flow() {
+                if let SE::Card { id: 8, at, .. } = e {
+                    self.inv_rect(at);
                 }
             }
         }
@@ -1276,7 +1288,7 @@ impl App {
                     }
                     (Rect::new(r.r() - self.d(41), r.y + (r.h - self.d(32) + 1) / 2, self.d(32), self.d(32)), Id::Chev(id), if o { "Hide all settings" } else { "Show all settings" })
                 }
-                SE::Card { id, side, .. } => (self.side_rect(r, id, side), if id == 8 { Id::Cmd(Cmd::ReplaceTm) } else { Id::Combo(id) }, ""),
+                SE::Card { id, at, .. } => (at, if id == 8 { Id::Cmd(Cmd::ReplaceTm) } else { Id::Combo(id) }, ""),
                 SE::Check(i, l, t) => {
                     let w = (self.tx.width(l, font::X14).ceil() as i32 + self.d(28)).max(self.d(120));
                     (Rect::new(r.x + self.d(64), r.y + self.d(8), w, self.d(32)), Id::SetCheck(i), t)
@@ -1296,6 +1308,7 @@ impl App {
 
     // ---- painting -----------------------------------------------------------------------
     pub fn paint(&mut self, hdc: HDC, dirty: Rect) {
+        let dirty = dirty.inter(&Rect::new(0, 0, self.w, self.h));
         anim::clock();
         // A band buffer keeps memory flat no matter how large the window is.
         let bh = self.h.min((3 << 18) / self.w.max(1)).max(64);
@@ -1348,6 +1361,13 @@ impl App {
     }
 
     pub fn draw(&mut self, cv: &mut Canvas) {
+        // Measured first: from here on only what draws has the text engine.
+        let flow = if self.page == Page::Settings { self.set_flow() } else { Vec::new() };
+        let Some(mut tx) = self.tx.0.take() else { return };
+        self.draw_with(cv, &mut tx, flow);
+        self.tx.0 = Some(tx);
+    }
+    fn draw_with(&mut self, cv: &mut Canvas, tx: &mut Text, flow: Vec<(Rect, SE)>) {
         let win_h = self.hwnd;
         let icons = self.eng.clone();
         let icons = icons.icons.lock().unwrap();
@@ -1358,10 +1378,7 @@ impl App {
             // DWM paints the caption buttons underneath us.
             cv.set(Rect::new(self.w - self.d(146), 0, self.d(146), self.d(32)), Color::CLEAR);
         }
-        // Split borrows: text engine and theme move into the context.
-        let tx: *mut Text = &mut self.tx;
-        // SAFETY: nothing called below touches self.tx through self.
-        let mut cx = Cx { cv, tx: unsafe { &mut *tx }, th: &th, s: self.s, icons: &icons, ipx: self.icon_px };
+        let mut cx = Cx { cv, tx, th: &th, s: self.s, icons: &icons, ipx: self.icon_px };
         let cx = &mut cx;
         if self.chrome() {
             self.draw_title(cx);
@@ -1387,7 +1404,7 @@ impl App {
             let clip = b;
             cx.cv.with_clip(clip, |cv| {
                 let mut c2 = Cx { cv, tx: cx.tx, th: &th, s: cx.s, icons: &icons, ipx: cx.ipx };
-                self.draw_body(&mut c2, b);
+                self.draw_body(&mut c2, b, flow);
             });
         }
         self.draw_ghosts(cx);
@@ -1569,7 +1586,7 @@ impl App {
             }
         }
     }
-    fn draw_body(&mut self, cx: &mut Cx, b: Rect) {
+    fn draw_body(&mut self, cx: &mut Cx, b: Rect, flow: Vec<(Rect, SE)>) {
         let th = cx.th;
         match self.page {
             Page::Performance => {
@@ -1580,7 +1597,7 @@ impl App {
                 }
                 return;
             }
-            Page::Settings => return self.draw_settings(cx),
+            Page::Settings => return self.draw_settings(cx, flow),
             _ => {}
         }
         let band = self.band();
@@ -1637,8 +1654,8 @@ impl App {
             }
         }
     }
-    fn draw_settings(&mut self, cx: &mut Cx) {
-        let mut flow = self.set_flow().into_iter().peekable();
+    fn draw_settings(&mut self, cx: &mut Cx, flow: Vec<(Rect, SE)>) {
+        let mut flow = flow.into_iter().peekable();
         while let Some((r, e)) = flow.next() {
             let fresh = match e {
                 SE::Card { id, open: Some(true), .. } => anim::ms(K::Card(id)),
@@ -1668,7 +1685,7 @@ impl App {
         if cx.cv.visible(r) {
             match e {
                 SE::Head(t) => cx.tx.draw_top(cx.cv, r, t, font::X14S, th.text, Al::L),
-                SE::Card { id, glyph, title, desc, open, side } => {
+                SE::Card { id, glyph, title, desc, open, side, at: q } => {
                     let k = if open == Some(true) { 0.0 } else { 1.0 };
                     let inner = rad - l as f32;
                     cx.cv.round4(r.inset(l, l, l, l), [inner, inner, inner * k, inner * k], th.card);
@@ -1694,7 +1711,6 @@ impl App {
                             dialog::link(cx, Rect::new(x, y, w.r.w, cx.d(20)), "Learn more", font::X12, self.hot == Id::Link, self.down == Id::Link);
                         }
                     }
-                    let q = self.side_rect(r, id, side);
                     let i = if open.is_some() { Id::Chev(id) } else if id == 8 { Id::Cmd(Cmd::ReplaceTm) } else { Id::Combo(id) };
                     let (hot, down) = (self.hot == i, self.down == i);
                     if let Some(o) = open {
@@ -1880,7 +1896,8 @@ impl App {
             self.hide_bubble();
             return Some(false);
         }
-        let l = self.tx.wrap_lines(&self.tip_text, font::X12, self.d(300));
+        let w = self.d(300);
+        let l = self.tx.wrap_lines(&self.tip_text, font::X12, w);
         let w = l.iter().map(|t| self.tx.width(t, font::X12).ceil() as i32).max().unwrap_or(0) + self.d(20);
         let h = self.d(16 * l.len() as i32 + 16);
         let (x, y) = self.mouse;
@@ -3059,22 +3076,38 @@ impl App {
         };
         self.show_dialog(Dialog::error(t, &m));
     }
-    fn end(&mut self, pids: Vec<u32>, tree: bool) {
-        let mut all = pids.clone();
-        if tree {
-            if let Some(s) = &self.snap {
-                let mut i = 0;
-                while i < all.len() {
-                    let me = s.procs.iter().find(|p| p.pid == all[i]).map_or(0, |p| p.st.create);
-                    for p in s.procs.iter() {
-                        if p.ppid == all[i] && p.pid != 0 && !all.contains(&p.pid) && p.st.create >= me {
-                            all.push(p.pid);
-                        }
-                    }
-                    i += 1;
-                }
-            }
+    /// Whether `who`, or with `tree` anything they started, takes Windows down with it.
+    fn critical(&self, who: &[Who], tree: bool) -> Option<Who> {
+        let find = |v: &[Who]| v.iter().copied().find(|w| actions::critical(w.pid));
+        find(who).or_else(|| self.snap.as_ref().filter(|_| tree).and_then(|s| find(&actions::family(&s.procs, who))))
+    }
+    /// Asks before Windows itself goes down; `name` is what `who` is called on screen.
+    fn warned(&mut self, who: &[Who], tree: bool, name: Option<&str>) -> bool {
+        let Some(c) = self.critical(who, tree) else { return false };
+        let image = || self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == c.pid)).map_or(format!("PID {}", c.pid), |p| p.st.image.clone());
+        let name = name.filter(|_| who.contains(&c)).map_or_else(image, str::to_string);
+        let who = who.to_vec();
+        self.show_dialog(Dialog::new(
+            &format!("Do you want to end the system process '{name}'?"),
+            "Ending this process will cause Windows to become unusable or shut down, causing you to lose any data hasn't been saved. Are you sure you want to continue?",
+            "Shut down",
+            "Cancel",
+            move |a, _| a.end_now(who, tree),
+        ));
+        true
+    }
+    /// Unlike `end_now`, looks once more for processes Windows cannot do without:
+    /// others may have been started since the question was asked.
+    fn end(&mut self, who: Vec<Who>, tree: bool) {
+        if !self.warned(&who, tree, None) {
+            self.end_now(who, tree);
         }
+    }
+    fn end_now(&mut self, who: Vec<Who>, tree: bool) {
+        let all = match &self.snap {
+            Some(s) if tree => actions::family(&s.procs, &who),
+            _ => who,
+        };
         let mut err = None;
         for p in &all {
             match actions::kill(*p) {
@@ -3098,30 +3131,24 @@ impl App {
             }
             return;
         }
-        if t.pids.iter().any(|p| actions::critical(*p)) {
-            return self.show_dialog(Dialog::new(
-                &format!("Do you want to end the system process '{}'?", t.name),
-                "Ending this process will cause Windows to become unusable or shut down, causing you to lose any data hasn't been saved. Are you sure you want to continue?",
-                "Shut down",
-                "Cancel",
-                move |a, _| a.end(t.pids, tree),
-            ));
+        if self.warned(&t.all, tree, Some(&t.name)) {
+            return;
         }
         if self.page != Page::Details {
-            return self.end(t.pids, tree);
+            return self.end_now(t.all, tree);
         }
-        let many = t.pids.len() > 1;
+        let many = t.all.len() > 1;
         let (a, b, c) = match (many, tree) {
             (false, false) => (format!("Do you want to end {}?", t.name), "If an open program is associated with this process, it will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process"),
             (false, true) => (format!("Do you want to end the process tree of {}?", t.name), "If open programs or processes are associated with this process tree, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree"),
             (true, false) => ("Do you want to end the selected processes?".into(), "If open programs are associated with the selected processes, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process"),
             (true, true) => ("Do you want to end the selected process trees?".into(), "If open programs or processes are associated with the selected process trees, they will close and you will lose any unsaved data. If you end a system process, it might result in system instability. Are you sure you want to continue?", "End process tree"),
         };
-        self.show_dialog(Dialog::new(&a, b, c, "Cancel", move |x, _| x.end(t.pids, tree)));
+        self.show_dialog(Dialog::new(&a, b, c, "Cancel", move |x, _| x.end(t.all, tree)));
     }
     fn set_eco(&mut self, t: Target) {
         let mut err = None;
-        for p in &t.pids {
+        for p in &t.all {
             if let Err(e) = actions::set_eco(*p, !t.eco) {
                 err = Some(e);
             }
@@ -3154,7 +3181,7 @@ impl App {
     }
     fn affinity(&mut self) {
         let Some(t) = self.target() else { return };
-        match actions::affinity(t.pid) {
+        match actions::affinity(t.who.pid) {
             Err(e) => self.error("Unable to access or set process affinity", e),
             Ok((g, m, sys)) => {
                 let mut list = vec![Check { label: "All Processors".into(), on: m == sys, ..Default::default() }];
@@ -3163,10 +3190,10 @@ impl App {
                         list.push(Check { label: if g > 0 { format!("CPU {i} (Group {g})") } else { format!("CPU {i}") }, on: m >> i & 1 == 1, id: 1 << i, ..Default::default() });
                     }
                 }
-                let pid = t.pid;
+                let who = t.who;
                 let mut d = Dialog::new("Processor affinity", &format!("Which processors are allowed to run \"{}\"?", t.image), "OK", "Cancel", move |a, d| {
                     let m = d.list.iter().filter(|c| c.on).fold(0, |m, c| m | c.id as usize);
-                    if let Err(e) = actions::set_affinity(pid, m) {
+                    if let Err(e) = actions::set_affinity(who, m) {
                         a.error("Unable to access or set process affinity", e);
                     }
                 });
@@ -3198,7 +3225,7 @@ impl App {
     fn wait_chain(&mut self) {
         let Some(t) = self.target() else { return };
         let name = t.image.clone();
-        let pid = t.pid;
+        let pid = t.who.pid;
         self.eng.job(move || actions::wait_chain(pid), move |a, v| {
             let nm = |p: u32| a.snap.as_ref().and_then(|s| s.procs.iter().find(|x| x.pid == p)).map_or(format!("PID {p}"), |x| x.st.image.clone());
             let hung = a.snap.as_ref().is_some_and(|s| s.wins.iter().any(|w| w.pid == pid && w.hung));
@@ -3226,11 +3253,11 @@ impl App {
             } else {
                 format!("{name} is running normally.")
             };
-            let mut d = Dialog::new("Analyze wait chain", &msg, "End process", "Cancel", |a, d| {
-                let mut p: Vec<u32> = d.list.iter().filter(|c| c.on).map(|c| c.id as u32).collect();
-                p.sort_unstable();
-                p.dedup();
-                a.end(p, false);
+            // As they are now; one started later under the same number is not meant.
+            let shown: Vec<Who> = a.snap.iter().flat_map(|s| s.procs.iter()).filter(|p| list.iter().any(|c| c.id == p.pid as u64)).map(Who::of).collect();
+            let mut d = Dialog::new("Analyze wait chain", &msg, "End process", "Cancel", move |a, d| {
+                let who = shown.into_iter().filter(|w| d.list.iter().any(|c| c.on && c.id == w.pid as u64)).collect();
+                a.end(who, false);
             });
             d.hint = Some((
                 "The analyze wait chain tree shows which processes (root nodes in the tree) are using, or waiting to use, a resource that is being used by another process (child nodes in the tree) and is required for the selected process to continue.",
@@ -3260,8 +3287,8 @@ impl App {
         let Some(t) = self.target() else { return };
         const T: &str = "Collecting process memory dump";
         self.dump_wait(T, "Please wait while the process is written to the file.");
-        let (pid, img) = (t.pid, t.image);
-        self.eng.job(move || actions::dump(pid, &img), |a, r| {
+        let (who, img) = (t.who, t.image);
+        self.eng.job(move || actions::dump(who, &img), |a, r| {
             a.dlg = None;
             match r {
                 Ok(p) => a.dump_done(T, p),
@@ -3357,7 +3384,7 @@ impl App {
                 let Some(t) = self.target() else { return };
                 self.eng.job(
                     move || {
-                        for p in &t.pids {
+                        for p in &t.all {
                             let _ = actions::kill(*p);
                         }
                         // Winlogon normally brings the shell back; start it if it does not.
@@ -3430,12 +3457,12 @@ impl App {
             }
             Cmd::GoDetails => {
                 if let Some(t) = self.target() {
-                    self.select_pid(Page::Details, t.pid);
+                    self.select_pid(Page::Details, t.who.pid);
                 }
             }
             Cmd::GoServices => {
                 if let Some(t) = self.target() {
-                    self.select_pid(Page::Services, t.pid);
+                    self.select_pid(Page::Services, t.who.pid);
                 }
             }
             Cmd::OpenLoc => {
@@ -3465,7 +3492,7 @@ impl App {
             }
             Cmd::Debug => {
                 let Some(t) = self.target() else { return };
-                if let Err(e) = actions::debug(t.pid) {
+                if let Err(e) = actions::debug(t.who) {
                     self.error("Unable to attach debugger", e);
                 }
             }
@@ -3480,14 +3507,14 @@ impl App {
             Cmd::Affinity => self.affinity(),
             Cmd::Virt => {
                 let Some(t) = self.target() else { return };
-                let on = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt) == Some(Virt::Enabled);
+                let on = self.snap.as_ref().and_then(|s| s.procs.iter().find(|p| p.pid == t.who.pid)).and_then(|p| p.st.det.get()).and_then(|d| d.virt) == Some(Virt::Enabled);
                 self.show_dialog(Dialog::new(
                     &format!("Do you want to change virtualization for '{}'?", t.image),
                     "Changing virtualization for a process may lead to undesired results including loss of data. You should do this only for debugging.",
                     "Change virtualization",
                     "Cancel",
                     move |a, _| {
-                        if let Err(e) = actions::set_virtualization(t.pid, !on) {
+                        if let Err(e) = actions::set_virtualization(t.who, !on) {
                             a.error("Unable to set virtualization", e);
                         }
                     },
@@ -3499,7 +3526,7 @@ impl App {
                 let body = if eco { "Changing the priority will turn off Efficiency mode. Do you want to continue?" } else { "Changing the priority of certain processes could cause system instability." };
                 let title = format!("Do you want to change the priority of '{}'?", t.image);
                 self.show_dialog(Dialog::new(&title, body, "Change priority", "Cancel", move |a, _| {
-                    for p in &t.pids {
+                    for p in &t.all {
                         if eco {
                             let _ = actions::set_eco(*p, false);
                         }

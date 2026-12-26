@@ -16,8 +16,51 @@ fn open(pid: u32, a: PROCESS_ACCESS_RIGHTS) -> Result<Handle, u32> {
     }
     unsafe { OpenProcess(a, false, pid).map(Handle).map_err(code) }
 }
-pub fn kill(pid: u32) -> Res {
-    let h = open(pid, PROCESS_TERMINATE)?;
+/// A process and when it started. Windows hands the number of one that ended to
+/// a later one, so what was chosen on screen is not found by number alone.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Who {
+    pub pid: u32,
+    pub born: i64,
+}
+impl Who {
+    pub fn of(p: &super::procs::Proc) -> Who {
+        Who { pid: p.pid, born: p.st.create }
+    }
+    /// Fails with 87, as for a number nothing has, when another process has it now.
+    fn open(self, a: PROCESS_ACCESS_RIGHTS) -> Result<Handle, u32> {
+        if !may_touch(self.pid) {
+            return Err(5);
+        }
+        let h = open(self.pid, a | PROCESS_QUERY_LIMITED_INFORMATION)?;
+        let (mut c, mut e, mut k, mut u) = Default::default();
+        unsafe { GetProcessTimes(h.0, &mut c, &mut e, &mut k, &mut u).map_err(code)? };
+        if (c.dwHighDateTime as i64) << 32 | c.dwLowDateTime as i64 == self.born { Ok(h) } else { Err(87) }
+    }
+}
+/// `who` and everything they started, as far as it is still running.
+pub fn family(procs: &[super::procs::Proc], who: &[Who]) -> Vec<Who> {
+    let mut all = who.to_vec();
+    let mut i = 0;
+    while i < all.len() {
+        let me = all[i];
+        i += 1;
+        // Its number may belong to another process by now, with children of its own.
+        if procs.iter().any(|p| p.pid == me.pid && p.st.create != me.born) {
+            continue;
+        }
+        for p in procs.iter().filter(|p| p.ppid == me.pid && !p.pseudo() && p.st.create >= me.born) {
+            if !all.iter().any(|w| w.pid == p.pid) {
+                all.push(Who::of(p));
+            }
+        }
+    }
+    // This program can only end the others while it still runs.
+    all.sort_by_key(|w| w.pid == std::process::id());
+    all
+}
+pub fn kill(who: Who) -> Res {
+    let h = who.open(PROCESS_TERMINATE)?;
     unsafe { TerminateProcess(h.0, 1).map_err(code) }
 }
 /// True when ending this process takes the OS down with it.
@@ -25,8 +68,8 @@ pub fn critical(pid: u32) -> bool {
     let Ok(h) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
     proc_info::<u32>(h.0, 29).unwrap_or(0) != 0
 }
-pub fn set_priority(pid: u32, c: PROCESS_CREATION_FLAGS) -> Result<bool, u32> {
-    let h = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)?;
+pub fn set_priority(who: Who, c: PROCESS_CREATION_FLAGS) -> Result<bool, u32> {
+    let h = who.open(PROCESS_SET_INFORMATION)?;
     unsafe {
         SetPriorityClass(h.0, c).map_err(code)?;
         Ok(GetPriorityClass(h.0) == c.0)
@@ -36,8 +79,8 @@ pub fn priority(pid: u32) -> u32 {
     open(pid, PROCESS_QUERY_LIMITED_INFORMATION).map(|h| unsafe { GetPriorityClass(h.0) }).unwrap_or(0)
 }
 /// EcoQoS + idle priority, exactly the pair "Efficiency mode" toggles.
-pub fn set_eco(pid: u32, on: bool) -> Res {
-    let h = open(pid, PROCESS_SET_INFORMATION)?;
+pub fn set_eco(who: Who, on: bool) -> Res {
+    let h = who.open(PROCESS_SET_INFORMATION)?;
     let s = PROCESS_POWER_THROTTLING_STATE { Version: 1, ControlMask: if on { 1 } else { 0 }, StateMask: if on { 1 } else { 0 } };
     unsafe {
         SetProcessInformation(h.0, ProcessPowerThrottling, &s as *const _ as _, size_of_val(&s) as u32).map_err(code)?;
@@ -55,15 +98,12 @@ pub fn affinity(pid: u32) -> Result<(u16, usize, usize), u32> {
     }
     Ok((g[0], p, s))
 }
-pub fn set_affinity(pid: u32, m: usize) -> Res {
-    let h = open(pid, PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION)?;
+pub fn set_affinity(who: Who, m: usize) -> Res {
+    let h = who.open(PROCESS_SET_INFORMATION)?;
     unsafe { SetProcessAffinityMask(h.0, m).map_err(code) }
 }
-pub fn set_virtualization(pid: u32, on: bool) -> Res {
-    if !may_touch(pid) {
-        return Err(5);
-    }
-    let h = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+pub fn set_virtualization(who: Who, on: bool) -> Res {
+    let h = who.open(PROCESS_QUERY_LIMITED_INFORMATION)?;
     unsafe {
         let mut t = HANDLE::default();
         OpenProcessToken(h.0, TOKEN_ADJUST_DEFAULT | TOKEN_QUERY, &mut t).map_err(code)?;
@@ -232,13 +272,10 @@ unsafe extern "system" fn dump_progress(_: *const u8, input: *const u8, output: 
     }
     true.into()
 }
-pub fn dump(pid: u32, image: &str) -> Result<String, u32> {
-    if !may_touch(pid) {
-        return Err(5);
-    }
+pub fn dump(who: Who, image: &str) -> Result<String, u32> {
     use windows::Win32::Storage::FileSystem::*;
     use windows::Win32::System::LibraryLoader::*;
-    let h = open(pid, PROCESS_ALL_ACCESS)?;
+    let h = who.open(PROCESS_ALL_ACCESS)?;
     let base = image.rsplit_once('.').map_or(image, |x| x.0);
     let dir = expand("%LOCALAPPDATA%\\Temp");
     let mut path = format!("{dir}\\{base}.DMP");
@@ -261,7 +298,7 @@ pub fn dump(pid: u32, image: &str) -> Result<String, u32> {
             param: usize,
         }
         let cb = Callback { f: dump_progress, param: 0 };
-        let ok = g(h.0, pid, f.0, 0x0004_1826, std::ptr::null(), std::ptr::null(), &cb as *const _ as _);
+        let ok = g(h.0, who.pid, f.0, 0x0004_1826, std::ptr::null(), std::ptr::null(), &cb as *const _ as _);
         let e = GetLastError().0 & 0xffff;
         drop(f);
         let _ = FreeLibrary(m);
@@ -351,15 +388,13 @@ pub fn kernel_dump(o: KDump) -> Result<String, (Fail, String)> {
     Ok(path)
 }
 
-/// Launch the registered just-in-time debugger on `pid`.
-pub fn debug(pid: u32) -> Res {
-    if !may_touch(pid) {
-        return Err(5);
-    }
+/// Launch the registered just-in-time debugger on a process.
+pub fn debug(who: Who) -> Res {
+    // While this is open the number stays with the process.
+    let _h = who.open(PROCESS_QUERY_LIMITED_INFORMATION)?;
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     let k = Key::open(HKEY_LOCAL_MACHINE, "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\AeDebug").ok_or(2u32)?;
-    let d = k.str("Debugger").filter(|d| !d.trim().is_empty()).ok_or(2u32)?;
-    let cmd = d.split_whitespace().next().filter(|_| false).map(str::to_string).unwrap_or(d);
+    let cmd = k.str("Debugger").filter(|d| !d.trim().is_empty()).ok_or(2u32)?;
     // The template takes pid and an optional event handle.
     let mut out = String::new();
     let mut n = 0;
@@ -367,7 +402,7 @@ pub fn debug(pid: u32) -> Res {
     while let Some(p) = it.next() {
         out += p;
         if it.peek().is_some() {
-            out += &if n == 0 { pid.to_string() } else { "0".into() };
+            out += &if n == 0 { who.pid.to_string() } else { "0".into() };
             n += 1;
         }
     }
