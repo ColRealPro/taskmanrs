@@ -10,7 +10,7 @@ a drop-in replacement for the windows 11 task manager, written in rust.
 
 it's designed to look and work exactly like the original, but it opens instantly and uses about a tenth of the memory.
 
-to use it with ctrl+shift+esc, go to **settings > replace task manager**. pick **restore** to switch back.
+to use it with ctrl+shift+esc, go to **settings > replace task manager**. click **restore** to switch back.
 
 <p align="center">
   <a href="assets/demo.mp4"><img src="assets/demo.webp" width="640" alt="taskmanrs switching between performance graphs and running apps"></a>
