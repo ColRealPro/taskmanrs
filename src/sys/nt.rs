@@ -13,10 +13,7 @@ windows_core_link! {
     fn NtQuerySystemInformation(class: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn NtQuerySystemInformationEx(class: u32, inp: *const c_void, inl: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
     fn NtQueryInformationProcess(h: HANDLE, class: u32, buf: *mut c_void, len: u32, ret: *mut u32) -> i32;
-    fn NtSetInformationProcess(h: HANDLE, class: u32, buf: *const c_void, len: u32) -> i32;
     fn NtSystemDebugControl(cmd: u32, inp: *const c_void, inl: u32, out: *mut c_void, outl: u32, ret: *mut u32) -> i32;
-    fn NtSuspendProcess(h: HANDLE) -> i32;
-    fn NtResumeProcess(h: HANDLE) -> i32;
 }
 
 pub const STATUS_INFO_LENGTH_MISMATCH: i32 = 0xC000_0004u32 as i32;

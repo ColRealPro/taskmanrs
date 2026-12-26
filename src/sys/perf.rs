@@ -36,9 +36,6 @@ impl Hist {
     pub fn max(&self) -> f32 {
         (0..self.len).filter_map(|i| self.ago(i)).fold(0.0, f32::max)
     }
-    pub fn clear(&mut self) {
-        self.len = 0;
-    }
 }
 
 // ---- perflib v2 -----------------------------------------------------------
@@ -173,7 +170,6 @@ pub struct Cpu {
     pub hist: Hist,
     pub khist: Hist,
     pub per: Vec<(Hist, Hist)>,
-    pub parked: Vec<bool>,
     /// logical processor -> NUMA node
     pub node_of: Vec<u32>,
 }
@@ -665,7 +661,7 @@ impl PerfSampler {
                 let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: luid, ..Default::default() };
                 q.Anonymous.QueryNode.NodeId = e.node;
                 unsafe {
-                    if D3DKMTQueryStatistics(&q) != STATUS_SUCCESS {
+                    if D3DKMTQueryStatistics(&raw mut q) != STATUS_SUCCESS {
                         continue;
                     }
                     let n = &q.QueryResult.NodeInformation;
@@ -685,7 +681,7 @@ impl PerfSampler {
                 let mut q = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_SEGMENT, AdapterLuid: luid, ..Default::default() };
                 q.Anonymous.QuerySegment.SegmentId = i as u32;
                 unsafe {
-                    if D3DKMTQueryStatistics(&q) == STATUS_SUCCESS {
+                    if D3DKMTQueryStatistics(&raw mut q) == STATUS_SUCCESS {
                         let r = q.QueryResult.SegmentInformation.BytesResident;
                         if *ap { sh += r } else { ded += r }
                     }
@@ -1020,12 +1016,12 @@ fn enum_gpus() -> Vec<Gpu> {
         let mut ty = 0u32;
         q(15, &mut ty as *mut _ as _, 4);
         // Skip software, indirect-display and paravirtual stand-ins.
-        let compute_only = ty >> 8 & 0 != 0 || ty >> 10 & 1 != 0 && ty & 2 == 0;
+        let compute_only = ty >> 10 & 1 != 0 && ty & 2 == 0;
         if ty & 4 != 0 || (ty & 1 == 0 && !compute_only) {
             continue;
         }
         let mut st = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_ADAPTER, AdapterLuid: a.AdapterLuid, ..Default::default() };
-        if unsafe { D3DKMTQueryStatistics(&mut st) } != STATUS_SUCCESS {
+        if unsafe { D3DKMTQueryStatistics(&raw mut st) } != STATUS_SUCCESS {
             continue;
         }
         let (segs, nodes) = unsafe { (st.QueryResult.AdapterInformation.NbSegments, st.QueryResult.AdapterInformation.NodeCount) };
@@ -1052,7 +1048,7 @@ fn enum_gpus() -> Vec<Gpu> {
         for i in 0..segs {
             let mut s = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_SEGMENT, AdapterLuid: a.AdapterLuid, ..Default::default() };
             s.Anonymous.QuerySegment.SegmentId = i;
-            let ok = unsafe { D3DKMTQueryStatistics(&s) } == STATUS_SUCCESS;
+            let ok = unsafe { D3DKMTQueryStatistics(&raw mut s) } == STATUS_SUCCESS;
             g.segs.push(!ok || unsafe { s.QueryResult.SegmentInformation.Aperture != 0 });
         }
         g.reserved = vram_gap(g.ded_total);
@@ -1080,7 +1076,7 @@ fn enum_gpus() -> Vec<Gpu> {
             }
             let mut s = D3DKMT_QUERYSTATISTICS { Type: D3DKMT_QUERYSTATISTICS_NODE, AdapterLuid: a.AdapterLuid, ..Default::default() };
             s.Anonymous.QueryNode.NodeId = i;
-            let last = unsafe { if D3DKMTQueryStatistics(&s) == STATUS_SUCCESS { s.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 } };
+            let last = unsafe { if D3DKMTQueryStatistics(&raw mut s) == STATUS_SUCCESS { s.QueryResult.NodeInformation.GlobalInformation.RunningTime } else { 0 } };
             g.engines.push(Engine { name, node: i, last, ..Default::default() });
         }
         order_engines(&mut g.engines);
@@ -1177,6 +1173,7 @@ fn virt_state() -> u8 {
 }
 
 /// One-off machine facts. Everything here is cheap (<2 ms total).
+#[allow(non_upper_case_globals)]
 pub fn statics(p: &mut Perf) {
     use windows::Win32::System::Registry::HKEY_LOCAL_MACHINE;
     use windows::Win32::System::SystemInformation::*;
@@ -1193,8 +1190,14 @@ pub fn statics(p: &mut Perf) {
         if GetLogicalProcessorInformationEx(RelationAll, Some(b.as_mut_ptr() as _), &mut l).is_ok() {
             let base = b.as_ptr() as *const u8;
             let mut o = 0;
-            while o < l as usize {
-                let i = &*(base.add(o) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX);
+            while o + 8 <= l as usize {
+                // Most records are shorter than the type, the last one too.
+                let mut i = SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX::default();
+                let n = ((base.add(o + 4) as *const u32).read_unaligned() as usize).min(l as usize - o);
+                if n < 8 {
+                    break;
+                }
+                std::ptr::copy_nonoverlapping(base.add(o), &raw mut i as *mut u8, n.min(size_of_val(&i)));
                 match i.Relationship {
                     RelationProcessorCore => c.cores += 1,
                     RelationProcessorPackage => c.sockets += 1,
@@ -1213,7 +1216,7 @@ pub fn statics(p: &mut Perf) {
                     }
                     _ => {}
                 }
-                o += i.Size as usize;
+                o += n;
             }
         }
         c.logical = GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);

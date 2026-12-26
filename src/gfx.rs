@@ -109,6 +109,7 @@ fn scale_px(c: u32, cov: u32) -> u32 {
 }
 
 pub struct Canvas {
+    /// `w` times `h` pixels
     pub buf: *mut u32,
     pub w: i32,
     pub h: i32,
@@ -120,7 +121,9 @@ pub struct Canvas {
 impl Canvas {
     #[inline(always)]
     fn row(&mut self, y: i32) -> &mut [u32] {
-        unsafe { std::slice::from_raw_parts_mut(self.buf.offset(((y - self.oy) * self.w) as isize), self.w as usize) }
+        // Everything drawn goes through here, so nothing can reach past the buffer.
+        assert!(y >= self.oy && y - self.oy < self.h && self.w >= 0 && !self.buf.is_null());
+        unsafe { std::slice::from_raw_parts_mut(self.buf.offset((y - self.oy) as isize * self.w as isize), self.w as usize) }
     }
     pub fn with_clip<R>(&mut self, r: Rect, f: impl FnOnce(&mut Self) -> R) -> R {
         let old = self.clip;
@@ -390,8 +393,10 @@ pub enum Face {
     /// Segoe UI Variable widens as it gets smaller; one face per size used.
     VarSmall,
     VarSemi20,
+    #[allow(dead_code)]
     VarSemi28,
     Fluent,
+    #[allow(dead_code)]
     Mdl2,
 }
 const N_FACES: usize = 8;
@@ -421,6 +426,7 @@ pub mod font {
     pub const X14: Font = xaml(Face::Var, 14.0);
     pub const X14S: Font = xaml(Face::VarSemi, 14.0);
     pub const X20S: Font = xaml(Face::VarSemi20, 20.0);
+    #[allow(dead_code)]
     pub const X28S: Font = xaml(Face::VarSemi28, 28.0);
     pub const I16: Font = xaml(Face::Fluent, 16.0);
     pub const I15: Font = xaml(Face::Fluent, 14.5);

@@ -64,7 +64,7 @@ pub fn bench() {
     let mut a = App::new(eng.clone(), Settings::default(), Page::Processes, s);
     a.load_app_icon();
     a.resize(969, 746);
-    let mut pump = |a: &mut App, d: u64| {
+    let pump = |a: &mut App, d: u64| {
         let t = Instant::now();
         while t.elapsed() < Duration::from_millis(d) {
             std::thread::sleep(Duration::from_millis(5));
