@@ -11,8 +11,11 @@ fn main() {
     // repository does not carry a copy of it.
     let ico = format!("{out}/app.ico");
     std::fs::write(&ico, task_manager_icon().expect("this Windows has no Task Manager to take the icon from")).unwrap();
+    for_installer(Path::new(&out), &std::fs::read(&ico).unwrap());
     let fix = |p: String| p.replace('\\', "/");
-    let rc = std::fs::read_to_string("assets/app.rc").unwrap().replace("\"app.ico\"", &format!("\"{}\"", fix(ico))).replace("\"app.manifest\"", &format!("\"{}\"", fix(format!("{root}/assets/app.manifest"))));
+    let ver = std::env::var("CARGO_PKG_VERSION").unwrap();
+    let num = ["MAJOR", "MINOR", "PATCH"].map(|n| std::env::var(format!("CARGO_PKG_VERSION_{n}")).unwrap()).join(",");
+    let rc = std::fs::read_to_string("assets/app.rc").unwrap().replace("\"app.ico\"", &format!("\"{}\"", fix(ico))).replace("\"app.manifest\"", &format!("\"{}\"", fix(format!("{root}/assets/app.manifest")))).replace("0,0,0", &num).replace("\"0.0.0\"", &format!("\"{ver}\""));
     let rc_path = Path::new(&out).join("app.rc");
     std::fs::write(&rc_path, rc).unwrap();
     embed_resource::compile(&rc_path, embed_resource::NONE).manifest_required().unwrap();
@@ -23,6 +26,17 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+    }
+}
+
+/// Puts the icon next to the exe, and its largest picture as a .png.
+fn for_installer(out: &Path, ico: &[u8]) {
+    let Some(dir) = out.ancestors().find(|p| p.ends_with("build")).and_then(Path::parent) else { return };
+    std::fs::write(dir.join("app.ico"), ico).unwrap();
+    let u32_at = |i: usize| u32::from_le_bytes(ico[i..i + 4].try_into().unwrap()) as usize;
+    // A width of 0 stands for 256, which is always stored as a PNG.
+    if let Some(e) = (6..).step_by(16).take(ico[4] as usize).find(|&e| ico[e] == 0) {
+        std::fs::write(dir.join("app.png"), &ico[u32_at(e + 12)..][..u32_at(e + 8)]).unwrap();
     }
 }
 

@@ -209,6 +209,21 @@ fn replace_and_restore() {
     p.remove().unwrap();
     assert!(clean(&p));
 
+    // What the installer put there is its own to list and remove.
+    std::fs::create_dir_all(&p.dir).unwrap();
+    std::fs::copy(&me, p.exe()).unwrap();
+    let setup = std::path::Path::new(&p.dir).join("unins000.exe");
+    std::fs::copy("C:\\Windows\\System32\\whoami.exe", &setup).unwrap();
+    p.install(&p.exe()).unwrap();
+    assert!(p.state() == State::On && Key::open(HKEY_CURRENT_USER, &app).is_none());
+    p.prove = |_| Err(ERROR_VIRUS_INFECTED);
+    assert!(p.install(&p.exe()).is_err());
+    assert!(raw().is_none() && std::path::Path::new(&p.exe()).exists());
+    p.prove = |_| Ok(());
+    std::fs::remove_file(setup).unwrap();
+    p.remove().unwrap();
+    assert!(clean(&p));
+
     // Another tool's redirect survives a round trip, by either way back.
     let other = r#""C:\Other Tool\x.exe" /t"#;
     let v: Vec<u8> = wide(other).iter().flat_map(|c| c.to_le_bytes()).collect();
@@ -245,6 +260,8 @@ fn replacing_shows_how_far_it_is() {
 #[test]
 fn defender_scan_accepts_a_system_file() {
     assert_eq!(replace::scan("C:\\Windows\\System32\\whoami.exe"), Ok(()));
+    // A scan that cannot be done is not a threat.
+    assert_eq!(replace::scan("C:\\taskmanrs-selftest\\none.exe"), Ok(()));
 }
 
 // ---- table rules -------------------------------------------------------------

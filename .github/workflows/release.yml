@@ -1,0 +1,66 @@
+# Publishing a release builds the installer and attaches it. The tag is the version.
+# "Run workflow" does the same without a release; the installer is then under Artifacts.
+name: Release
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  TAG: ${{ github.event.release.tag_name }}
+
+jobs:
+  test:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+      - run: cargo test --locked
+
+  build:
+    # The app's icon comes from this Windows, so it has to be one with the Windows 11 look.
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Take the version from the tag
+        if: env.TAG != ''
+        run: |
+          $v = $env:TAG -replace '^v'
+          if ($v -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z.-]+)?$') { throw "The tag '$env:TAG' is not a version such as v1.2.3" }
+          (Get-Content Cargo.toml -Raw) -replace '(?m)^version = "[^"]*"', "version = `"$v`"" | Set-Content Cargo.toml -NoNewline
+          cargo update --workspace
+
+      - run: cargo build --release --locked
+
+      - name: Build the installer
+        run: |
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Qp installer\setup.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+      - name: Try the installer
+        run: installer\test.ps1
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TaskManRs-Setup
+          path: target/release/TaskManRs-Setup.exe
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'release'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: TaskManRs-Setup
+      - run: gh release upload "$TAG" TaskManRs-Setup.exe --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

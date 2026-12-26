@@ -24,6 +24,8 @@ const VALUE: &str = "Debugger";
 const PREVIOUS: &str = "TaskManRsPrevious";
 const EXE: &str = "taskmanrs.exe";
 const UNDO: &str = "Restore Task Manager.reg";
+/// There when the installer (installer/setup.iss) put the program in place.
+const SETUP: &str = "unins000.exe";
 /// What Windows reports when an antivirus blocks a file.
 pub const ERROR_VIRUS_INFECTED: u32 = 225;
 
@@ -64,6 +66,10 @@ impl Place {
     pub fn undo_file(&self) -> String {
         format!("{}\\{UNDO}", self.dir)
     }
+    /// Its files and its entry in Installed apps then belong to the installer.
+    fn by_setup(&self) -> bool {
+        Path::new(&self.dir).join(SETUP).exists()
+    }
     fn command(&self) -> String {
         format!("\"{}\"", self.exe())
     }
@@ -93,7 +99,7 @@ impl Place {
             r
         });
         if r.is_err() && !(self.state() == State::On && Path::new(&to).exists()) {
-            let _ = self.remove();
+            let _ = if self.by_setup() { self.restore() } else { self.remove() };
         }
         r
     }
@@ -132,6 +138,9 @@ impl Place {
     }
     /// Lists the program under Installed apps, as anything in Program Files should be.
     fn register(&self) -> Result<(), u32> {
+        if self.by_setup() {
+            return Ok(());
+        }
         let k = Key::create(self.root, &self.app).map_err(|e| e.0)?;
         for (n, v) in [("DisplayName", "TaskManRs".to_string()), ("DisplayVersion", env!("CARGO_PKG_VERSION").into()), ("Publisher", "TaskManRs".into()), ("DisplayIcon", self.exe()), ("InstallLocation", self.dir.clone()), ("UninstallString", format!("{} --uninstall", self.command()))] {
             k.set(n, REG_SZ, &bytes(&v)).map_err(|e| e.0)?;
@@ -173,6 +182,9 @@ impl Place {
     }
     pub fn remove(&self) -> Result<(), u32> {
         self.restore()?;
+        if self.by_setup() {
+            return Command::new(Path::new(&self.dir).join(SETUP)).spawn().map(drop).map_err(io);
+        }
         self.delete_key(&self.app);
         let _ = std::fs::remove_file(self.undo_file());
         self.sweep();
@@ -216,8 +228,11 @@ fn bytes(s: &str) -> Vec<u8> {
 }
 /// Runs a program without a window and returns its exit code.
 fn run(exe: &str, args: &[&str], limit: Duration) -> Result<i32, u32> {
+    run_to(exe, args, limit, Stdio::null())
+}
+fn run_to(exe: &str, args: &[&str], limit: Duration, out: Stdio) -> Result<i32, u32> {
     const NO_WINDOW: u32 = 0x0800_0000;
-    let mut c = Command::new(exe).args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().map_err(io)?;
+    let mut c = Command::new(exe).args(args).creation_flags(NO_WINDOW).stdin(Stdio::null()).stdout(out).stderr(Stdio::null()).spawn().map_err(io)?;
     let t = Instant::now();
     loop {
         if let Some(s) = c.try_wait().map_err(io)? {
@@ -233,7 +248,13 @@ fn run(exe: &str, args: &[&str], limit: Duration) -> Result<i32, u32> {
 /// Asks Microsoft Defender about a file. A report only: nothing is removed.
 pub fn scan(file: &str) -> Result<(), u32> {
     let mp = format!("{}\\Windows Defender\\MpCmdRun.exe", program_files());
-    match run(&mp, &["-Scan", "-ScanType", "3", "-File", file, "-DisableRemediation"], Duration::from_secs(60)) {
+    let (mut said, out) = std::io::pipe().map_err(io)?;
+    let r = run_to(&mp, &["-Scan", "-ScanType", "3", "-File", file, "-DisableRemediation"], Duration::from_secs(60), out.into());
+    let mut text = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut said, &mut text);
+    match r {
+        // The same code stands for a threat and for a scan that could not be done.
+        Ok(2) if String::from_utf8_lossy(&text).contains("hr = 0x") => Ok(()),
         // This scan ignores exclusions, so honour one the user has made.
         Ok(2) if run(&mp, &["-CheckExclusion", "-Path", file], Duration::from_secs(10)) != Ok(0) => Err(ERROR_VIRUS_INFECTED),
         // Another antivirus may be in charge; running the file covers that.
