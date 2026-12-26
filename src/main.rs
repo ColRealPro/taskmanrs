@@ -40,6 +40,12 @@ pub fn mark(what: &str) {
 }
 
 fn main() {
+    // Only Windows' own copies of its DLLs, never one lying beside this file. The
+    // linker does the same for those needed before this line (see build.rs).
+    unsafe {
+        use windows::Win32::System::LibraryLoader::*;
+        let _ = SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32);
+    }
     mark("main");
     let args: Vec<String> = std::env::args().skip(1).collect();
     let val = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();

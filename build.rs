@@ -26,6 +26,9 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:{d}.dll");
         }
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        // DLLs come from System32 only (LOAD_LIBRARY_SEARCH_SYSTEM32), not from the
+        // folder the program is in, which may be Downloads.
+        println!("cargo:rustc-link-arg-bins=/DEPENDENTLOADFLAG:0x800");
     }
 }
 
