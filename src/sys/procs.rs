@@ -23,15 +23,37 @@ pub struct Static {
     pub create: i64,
     /// Image name, e.g. `chrome.exe`.
     pub image: String,
+    /// Set for browsers that name their own processes.
+    pub host: Option<super::work::Host>,
     pub path: String,
     pub file: OnceLock<Arc<FileInfo>>,
-    /// What the Start menu calls this program, if it is listed there.
+    /// What this process goes by, see `name`.
     pub app: OnceLock<String>,
+    /// The same as of the last run, shown until it is known.
+    pub was: OnceLock<String>,
     pub icon: OnceLock<u32>,
+    /// The packaged app it is part of, empty for none, and the icon of that.
+    pub pack: OnceLock<String>,
+    pub logo: OnceLock<u32>,
+    /// A Store app of the kind that lives in a sandbox, which goes by the logo everywhere but in Details
+    pub tile: OnceLock<bool>,
+    /// What Details calls the package it runs under
+    pub label: OnceLock<String>,
     pub det: OnceLock<Detail>,
     pub cmd: OnceLock<String>,
     pub pkg: OnceLock<Option<String>>,
     pub ctx: OnceLock<&'static str>,
+}
+/// A description without what looks like a file extension, whatever follows the dot:
+/// Task Manager lists `PowerToys.Run` as "PowerToys".
+pub fn stem(s: &str) -> &str {
+    let f = s.rfind(['\\', '/']).map_or(0, |i| i + 1);
+    // What follows a colon would be a stream of the file.
+    let name = s[f..].split(':').next().unwrap_or("");
+    match name.rfind('.') {
+        Some(i) if i > 0 && name != ".." => &s[..f + i],
+        _ => s,
+    }
 }
 impl Static {
     /// Display name used by the Processes page: file description, else image name.
@@ -41,11 +63,48 @@ impl Static {
             _ => &self.image,
         }
     }
-    /// Name of the program's rows: its Start menu name wins over the description.
+    /// Name of the program's rows.
     pub fn app_title(&self) -> &str {
-        match self.app.get() {
+        match self.app.get().or_else(|| self.was.get()) {
             Some(a) if !a.is_empty() => a,
             _ => self.title(),
+        }
+    }
+    /// Icon of its row in Processes and Users
+    pub fn face(&self) -> Option<u32> {
+        self.logo.get().filter(|_| self.tile.get() == Some(&true)).or_else(|| self.icon.get()).copied()
+    }
+    /// Whether Windows runs it as such an app.
+    pub fn immersive(&self) -> bool {
+        #[link(name = "user32", kind = "raw-dylib")]
+        unsafe extern "system" {
+            fn GetProcessUIContextInformation(p: HANDLE, i: *mut [u32; 2]) -> i32;
+        }
+        let mut i = [0; 2];
+        self.open(PROCESS_QUERY_LIMITED_INFORMATION).is_ok_and(|h| unsafe { GetProcessUIContextInformation(h.0, &mut i) } != 0) && i[0] == 1
+    }
+    pub fn pack(&self) -> Option<&str> {
+        self.pack.get().map(String::as_str).filter(|s| !s.is_empty())
+    }
+    /// The app the process belongs to names it, then its description, then its file.
+    pub fn name(&self, app: &str) -> String {
+        // The kernel goes by its file, and what else runs in it by what that says.
+        let kernel = || expand("%SystemRoot%\\System32\\ntoskrnl.exe");
+        match self.image.as_str() {
+            _ if self.pid == 4 => return super::packages::shell_name(&kernel()).unwrap_or_default(),
+            "Registry" | "Secure System" => return stem(&file_info(&kernel()).desc).to_string(),
+            _ => {}
+        }
+        // Services and web pages have names of their own.
+        if self.pid <= 4 || self.host == Some(super::work::Host::WebView) || self.image.eq_ignore_ascii_case("svchost.exe") {
+            return String::new();
+        }
+        if !app.is_empty() {
+            return app.to_string();
+        }
+        match self.file.get() {
+            Some(f) if !f.desc.is_empty() => stem(&f.desc).to_string(),
+            _ => super::packages::shell_name(&self.path).unwrap_or_default(),
         }
     }
     pub fn publisher(&self) -> &str {
@@ -88,6 +147,8 @@ pub struct Detail {
     pub xfg: &'static str,
     pub dpi: &'static str,
     pub isolation: &'static str,
+    /// Windows stops with it.
+    pub vital: bool,
 }
 #[derive(Clone, Copy, PartialEq)]
 pub enum Virt {
@@ -131,6 +192,7 @@ impl Detail {
     fn read(p: &Static) -> Detail {
         let mut d = Detail { arch: "", bits: "", shadow: "", xfg: ""  , dpi: "", isolation: "", ..Default::default() };
         let Ok(h) = p.open(PROCESS_QUERY_LIMITED_INFORMATION) else { return d };
+        d.vital = proc_info::<u32>(h.0, 29).unwrap_or(0) != 0;
         unsafe {
             let mut t = HANDLE::default();
             if OpenProcessToken(h.0, TOKEN_QUERY, &mut t).is_ok() {
@@ -250,6 +312,8 @@ pub struct Proc {
     pub eco: bool,
     pub throttled: Option<bool>,
     pub job: u32,
+    /// What a browser says this process of its own is for.
+    pub unit: Option<Arc<super::work::Unit>>,
 }
 impl Proc {
     pub fn pseudo(&self) -> bool {
@@ -288,8 +352,8 @@ pub struct Sampler {
     ncpu: f64,
 }
 
-fn mk_static(pid: u32, create: i64, image: String, path: String) -> Arc<Static> {
-    Arc::new(Static { pid, create, image, path, file: OnceLock::new(), app: OnceLock::new(), icon: OnceLock::new(), det: OnceLock::new(), cmd: OnceLock::new(), pkg: OnceLock::new(), ctx: OnceLock::new() })
+pub fn mk_static(pid: u32, create: i64, image: String, path: String) -> Arc<Static> {
+    Arc::new(Static { pid, create, host: super::work::host(&image), image, path, file: OnceLock::new(), pack: OnceLock::new(), logo: OnceLock::new(), label: OnceLock::new(), tile: OnceLock::new(), app: OnceLock::new(), was: OnceLock::new(), icon: OnceLock::new(), det: OnceLock::new(), cmd: OnceLock::new(), pkg: OnceLock::new(), ctx: OnceLock::new() })
 }
 
 /// `\Device\HarddiskVolumeN` -> drive letter map.
@@ -496,6 +560,7 @@ impl Sampler {
                 eco: throttled == Some(true) && i.base_prio <= 4,
                 throttled,
                 job: if full && (i.next as usize) >= th + n * tsz + 356 { unsafe { (p.add(th + n * tsz + 352) as *const u32).read_unaligned() } } else { 0 },
+                unit: None,
                 st: e.st.clone(),
             });
             (e.cpu, e.cycles, e.disk, e.net, e.ws, e.faults, e.throttled) = (cpu, i.cycles, disk, net, ws, i.faults, throttled);
@@ -512,7 +577,7 @@ impl Sampler {
         let mk = |st: &Arc<Static>, cpu: f64| Proc {
             pid: st.pid, ppid: 0, session: 0, cpu: cpu as f32, cpu_time: 0, cycles: 0, mem: 0, ws: 0, peak_ws: 0, ws_delta: 0, commit: 0, paged: 0, nonpaged: 0,
             faults: 0, fault_delta: 0, base_prio: 0, handles: 0, threads: 0, io: [0; 6], disk: 0.0, net: 0.0, gpu: 0.0, gpu_engine: None, gpu_ded: 0, gpu_sys: 0,
-            suspended: false, hung: false, eco: false, throttled: None, job: 0, st: st.clone(),
+            suspended: false, hung: false, eco: false, throttled: None, job: 0, unit: None, st: st.clone(),
         };
         out.push(mk(&self.special[0], intr * 100.0));
         let transient = (busy - intr) * 100.0 - sum;

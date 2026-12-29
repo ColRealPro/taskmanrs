@@ -15,7 +15,7 @@ use crate::sys::services::Ctl;
 use crate::sys::{actions, replace, services, startup, users, util::*};
 use crate::textbox::*;
 use crate::theme::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Instant;
 use windows::Win32::Foundation::*;
@@ -68,6 +68,9 @@ enum Drag {
     Bar(bool, i32),
     ColEdge(u16, i32),
     Header(u16, i32),
+    /// A press on a row of a big list, which acts when it ends: whether it is the second
+    /// of a double click, and the group whose arrow it began on.
+    Row(bool, Option<u64>),
     Splitter,
     PerfBar(i32),
     Search,
@@ -319,6 +322,8 @@ pub struct App {
     swap: Option<Swap>,
     svc_icon: u32,
     user_icon: u32,
+    /// Pictures of the accounts seen, by name; without one it is `user_icon`.
+    user_pics: HashMap<String, Option<u32>>,
     app_icon: Option<crate::sys::icons::Pix>,
     icon_px: i32,
     open_users: HashSet<u64>,
@@ -333,6 +338,8 @@ pub struct App {
     bubble: Option<(Rect, Vec<String>)>,
     pub tray: Option<crate::tray::Tray>,
     typed: (u64, String),
+    /// Enter is down on a row that may have a window to go to.
+    enter: bool,
     dirty: bool,
     buf: Vec<u32>,
     bufdc: Option<(HDC, HBITMAP, *mut u32, i32, i32)>,
@@ -359,7 +366,7 @@ impl App {
         App {
             hwnd: HWND::default(), eng, st, th, tx, s, w: 0, h: 0, page, snap: None, model: Model::default(), lists, search: TextBox::default(), hot: Id::None, down: Id::None, drag: Drag::None, wid: Vec::new(),
             overflow: Vec::new(), dlg: None, drop: None, fly: None, ghosts: Vec::new(), pill: (0.0, 0.0), perf: PerfUi::new(), modal: Vec::new(), active: true, visible: true, elevated: actions::is_elevated(), start: Vec::new(), start_loaded: false, bios: None, hist: Vec::new(), hist_all: [0; 9], flat, hist_state: 0, hist_gen: 0, caret: false,
-            replaced: replace::State::Off, swap: None, svc_icon: u32::MAX, user_icon: u32::MAX, app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()),
+            replaced: replace::State::Off, swap: None, svc_icon: u32::MAX, user_icon: u32::MAX, user_pics: HashMap::new(), app_icon: None, icon_px, open_users: HashSet::new(), cards: [true; 3], set_scroll: 0, set_h: 0, mouse: (-1, -1), tip_text: String::new(), tip_xaml: false, bubble: None, tray: None, typed: (0, String::new()), enter: false,
             dirty: true, buf: Vec::new(), bufdc: None,
         }
     }
@@ -508,7 +515,7 @@ impl App {
     }
     pub fn rebuild(&mut self) {
         let filter = self.search.str();
-        let App { snap: Some(s), model, lists, st, page, open_users, flat, .. } = self else { return };
+        let App { snap: Some(s), model, lists, st, page, open_users, flat, user_pics, eng, icon_px, .. } = self else { return };
         match *page {
             Page::Processes => {
                 model.build(s);
@@ -519,6 +526,14 @@ impl App {
             Page::Users => {
                 model.build(s);
                 user_rows(s, &mut lists[Tab::Users as usize], open_users, &filter, model);
+                for u in s.sessions.iter().filter(|u| !user_pics.contains_key(&u.user)).cloned().collect::<Vec<_>>() {
+                    user_pics.insert(u.user.clone(), None);
+                    let (e, px) = (eng.clone(), *icon_px);
+                    eng.job(move || (u.picture(px).map(|p| e.add_icon(p)), u.user), |a, (i, n)| {
+                        a.user_pics.insert(n, i);
+                        a.inv();
+                    });
+                }
             }
             Page::Startup => self.start_rows(),
             Page::AppHistory => self.hist_rows(),
@@ -540,6 +555,7 @@ impl App {
             anim::start(K::Pill, 600.0, Rect::new(x, a.min(b) as i32 - 1, w, (a - b).abs() as i32 + self.d(16) + 2));
         }
         anim::forget();
+        self.lists.iter_mut().for_each(|l| l.ring = false);
         self.page = p;
         self.eng.need_users.store(p == Page::Users, std::sync::atomic::Ordering::Relaxed);
         self.hot = Id::None;
@@ -696,6 +712,15 @@ impl App {
                         if (n as usize) < l.rows.len() {
                             l.select(n as usize, false, false);
                         }
+                    }
+                }
+                // Clicks n times where the mouse is
+                "click" => {
+                    self.layout();
+                    for _ in 0..n.max(1) {
+                        let (x, y) = self.mouse;
+                        self.mouse_down(x, y, false, false, false);
+                        self.mouse_up(x, y);
                     }
                 }
                 "sort" => {
@@ -908,22 +933,15 @@ impl App {
         let r = *l.rows.iter().find(|r| r.key == key)?;
         let of = |p: &Proc| Target { all: vec![Who::of(p)], who: Who::of(p), name: proc_title(p), image: p.st.image.clone(), path: p.st.path.clone(), hwnd: s.wins.iter().find(|w| w.pid == p.pid).map(|w| w.hwnd), win_only: false, eco: p.eco, no_eco: eco_denied(p), kind: 1 };
         match self.page {
-            Page::Processes | Page::Users => {
-                let gi = if self.page == Page::Users {
-                    if r.sub >> 30 != 1 {
-                        return None;
-                    }
-                    (r.sub & 0x3fff_ffff) as usize
-                } else {
-                    r.idx as usize
-                };
-                let g = self.model.groups.get(gi)?;
+            Page::Users => s.procs.get((r.sub & 0x3fff_ffff) as usize).filter(|p| r.sub >> 30 == 1 && !p.pseudo()).map(of),
+            Page::Processes => {
+                let g = self.model.groups.get(r.idx as usize)?;
                 let sub = (r.sub & 0x3fff_ffff) as usize;
                 let m = s.procs.get(g.main)?;
                 if m.pseudo() {
                     return None;
                 }
-                if self.page == Page::Processes && r.sub >> 30 == 1 {
+                if r.sub >> 30 == 1 {
                     return s.procs.get(sub).map(|p| Target { kind: g.kind, ..of(p) });
                 }
                 let mut t = of(m);
@@ -932,7 +950,7 @@ impl App {
                 t.eco = g.eco;
                 t.all = g.procs.iter().rev().filter_map(|&i| s.procs.get(i)).map(Who::of).collect();
                 t.hwnd = g.wins.first().map(|w| w.hwnd);
-                if self.page == Page::Processes && r.sub >> 30 == 2 {
+                if r.sub >> 30 == 2 {
                     t.hwnd = g.wins.get(sub).map(|w| w.hwnd);
                     t.name = g.wins.get(sub).map(|w| w.title.clone()).unwrap_or_default();
                     t.win_only = true;
@@ -1619,7 +1637,7 @@ impl App {
             }
         }
         let Some(t) = Self::tab(self.page) else { return };
-        let App { lists, snap, model, st, start, hist, hist_all, svc_icon, user_icon, .. } = self;
+        let App { lists, snap, model, st, start, hist, hist_all, svc_icon, user_icon, user_pics, .. } = self;
         let l = &mut lists[t as usize];
         let sn = snap.as_deref();
         let perf = sn.map(|s| &s.perf);
@@ -1630,7 +1648,7 @@ impl App {
                 (Tab::Start, _) => start.get(r.idx as usize).map_or(Cell::default(), |i| Self::start_cell(i, id, sn)),
                 (Tab::Hist, _) => hist.get(r.idx as usize).map_or(Cell::default(), |i| i.cell(id, hist_all.get(id as usize).copied().unwrap_or(0))),
                 (Tab::Proc, Some(s)) => model.cell(r, id, s, st, cx_th(&th)),
-                (Tab::Users, Some(s)) => user_cell(s, model, r, id, st, cx_th(&th), Some(*user_icon)),
+                (Tab::Users, Some(s)) => user_cell(s, model, r, id, st, cx_th(&th), s.sessions.get(r.idx as usize).and_then(|u| *user_pics.get(&u.user)?).or(Some(*user_icon))),
                 (Tab::Det, Some(s)) => s.procs.get(r.idx as usize).map_or(Cell::default(), |p| detail_cell(p, id, s, st)),
                 (Tab::Svc, Some(s)) => service_cell(s, r, id, Some(*svc_icon)),
                 _ => Cell::default(),
@@ -1845,6 +1863,11 @@ impl App {
                 }
                 l.hover = row;
             }
+            let hot = match h { Hit::Expander(i) => Some(i), _ => None };
+            if hot != l.hot {
+                inv.extend([hot, l.hot].into_iter().flatten().filter(|&r| r < l.rows.len()).map(|r| l.row_rect(r)));
+                l.hot = hot;
+            }
             if hc != l.hover_col || hb != l.hover_bar {
                 l.hover_col = hc;
                 l.hover_bar = hb;
@@ -1987,7 +2010,7 @@ impl App {
                     self.inv_rect(r);
                 }
             }
-            Drag::None => self.hover_at(x, y, true),
+            Drag::None | Drag::Row(..) => self.hover_at(x, y, true),
         }
     }
     pub fn mouse_leave(&mut self) {
@@ -2082,6 +2105,7 @@ impl App {
             self.down = id;
             self.hot = id;
             self.icons();
+            self.unring();
             if id != Id::SearchClear && id != Id::SearchGo {
                 self.blur();
             }
@@ -2119,20 +2143,15 @@ impl App {
             return;
         }
         let multi = self.page == Page::Details;
-        let mut toggle = None;
         let Some(l) = self.list_mut() else { return };
         let lr = l.rect;
         match l.hit(x, y) {
             Hit::Header(c) => self.drag = Drag::Header(c, x),
             Hit::Edge(c) if double => self.cmd(Cmd::FitCol(c)),
             Hit::Edge(c) => self.drag = Drag::ColEdge(c, x),
-            Hit::Expander(i) => toggle = Some(i),
-            Hit::Row(i, _) => {
-                if double && l.rows[i].expand.is_some() {
-                    toggle = Some(i);
-                }
-                l.select(i, ctrl && multi, shift && multi);
-            }
+            Hit::Expander(i) => self.drag = Drag::Row(double, Some(l.rows[i].key)),
+            Hit::Row(..) if l.big => self.drag = Drag::Row(double, None),
+            Hit::Row(i, _) => l.select(i, ctrl && multi, shift && multi),
             Hit::VBar => {
                 if let Some(o) = l.grab(x, y, false) {
                     self.drag = Drag::Bar(false, o);
@@ -2143,14 +2162,70 @@ impl App {
                     self.drag = Drag::Bar(true, o);
                 }
             }
-            Hit::Empty => l.sel.clear(),
-            Hit::None => {}
-        }
-        if let Some(i) = toggle {
-            self.toggle_row(i, None);
+            Hit::Empty if !l.big => l.sel.clear(),
+            Hit::Empty => self.drag = Drag::Row(double, None),
+            Hit::None => {
+                l.set_ring(false);
+            }
         }
         self.inv_rect(lr);
         self.sync_commands();
+    }
+    /// Clicks and tells whether the focus border shows.
+    #[cfg(test)]
+    pub fn try_click(&mut self, x: i32, y: i32) -> bool {
+        self.mouse_down(x, y, false, false, false);
+        self.mouse_up(x, y);
+        self.list().is_some_and(|l| l.ring)
+    }
+    /// Where row `i` of the list begins, and the space right of its columns.
+    #[cfg(test)]
+    pub fn spots(&self, i: usize) -> Option<(crate::list::Row, i32, i32, i32)> {
+        let l = self.list()?;
+        let c = l.col_rects();
+        Some((*l.rows.get(i)?, l.row_rect(i).y + 10, c[0].1, c.last()?.1 + c.last()?.2 + 10))
+    }
+    /// The mouse button came up over a big list. Whichever row it is over then counts.
+    fn row_up(&mut self, x: i32, y: i32, double: bool, arrow: Option<u64>) {
+        let Some(l) = self.list() else { return };
+        let (i, on) = match l.hit(x, y) {
+            Hit::Row(i, _) if l.rows[i].kind != Kind::Group => (i, false),
+            Hit::Expander(i) => (i, true),
+            // Beside the rows: they stay as they are, without the border.
+            _ => return self.unring(),
+        };
+        let stuck = self.stuck(i);
+        let Some(l) = self.list_mut() else { return };
+        let r = l.rows[i];
+        l.press(i, double, stuck);
+        // Nor does it stay around what an arrow opens or closes.
+        let arrow = on && arrow == Some(r.key);
+        l.set_ring(!arrow);
+        let enter = double && r.kind == Kind::Child && l.sel == [r.key];
+        if arrow || !on && double && r.expand.is_some() {
+            self.toggle_row(i, None);
+        }
+        self.inv_rect(self.body());
+        self.sync_commands();
+        if enter && self.switchable() {
+            self.cmd(Cmd::SwitchTo);
+        }
+    }
+    fn unring(&mut self) {
+        if self.list_mut().is_some_and(|l| l.ring && l.set_ring(false)) {
+            self.inv_rect(self.body());
+        }
+    }
+    /// Whether row `i` is in a group that does not respond. Such a group only goes as a whole.
+    fn stuck(&self, i: usize) -> bool {
+        self.page == Page::Processes && self.list().and_then(|l| l.rows.get(i)).and_then(|r| self.model.groups.get(r.idx as usize)).is_some_and(|g| g.hung)
+    }
+    /// The rows lose their focus border along with the focus, and do not get it back with it.
+    pub fn settle(&mut self) {
+        let kept = self.active && !self.search.focus && self.dlg.is_none();
+        if !kept {
+            self.unring();
+        }
     }
     fn toggle_row(&mut self, i: usize, to: Option<bool>) {
         let page = self.page;
@@ -2205,10 +2280,12 @@ impl App {
                 if l.drag_col.take().is_none() {
                     self.sort_by(c);
                 }
+                self.unring();
                 self.save_cols();
                 self.inv_rect(self.body());
             }
             Drag::ColEdge(..) => self.save_cols(),
+            Drag::Row(double, arrow) => return self.row_up(x, y, double, arrow),
             _ => {}
         }
         let id = std::mem::replace(&mut self.down, Id::None);
@@ -2349,6 +2426,16 @@ impl App {
         self.inv_rect(self.body());
     }
 
+    /// Enter goes to the window of a row that has nothing to open, once it is let go.
+    pub fn key_up(&mut self, vk: u16, shift: bool) {
+        if vk == 0x0D && std::mem::take(&mut self.enter) && self.switchable() {
+            self.cmd(if shift { Cmd::Front } else { Cmd::SwitchTo });
+        }
+    }
+    /// Whether the selection is a single window of another program.
+    fn switchable(&self) -> bool {
+        self.target().is_some_and(|t| t.hwnd.is_some() && t.all.len() == 1 && t.who.pid != std::process::id())
+    }
     pub fn char(&mut self, ch: char) {
         if let Some(d) = &mut self.dlg {
             if let Some(t) = d.inputs.iter_mut().find(|t| t.1.focus) {
@@ -2378,6 +2465,7 @@ impl App {
             if let Some(i) = self.find_row(&t) {
                 if let Some(l) = self.list_mut() {
                     l.select(i, false, false);
+                    l.set_ring(true);
                 }
                 self.inv_rect(self.body());
                 self.sync_commands();
@@ -2581,6 +2669,7 @@ impl App {
         }
         let multi = self.page == Page::Details;
         let page = self.page;
+        self.enter = false;
         let Some(l) = self.list_mut() else { return false };
         let pg = l.page_rows();
         let cur = l.focus.and_then(|k| l.row_of(k));
@@ -2612,27 +2701,41 @@ impl App {
             0x22 => l.step(pg, shift, multi),
             0x24 => l.step(i32::MIN / 2, shift, multi),
             0x23 => l.step(i32::MAX / 2, shift, multi),
+            0x25 | 0x27 if !l.big => {}
+            // Right opens a group, then goes through the cells of its row. Left goes back
+            // through them, closes the group, and leaves a row inside one for the group.
             0x25 | 0x27 => {
-                if let Some(i) = cur {
-                    self.toggle_row(i, Some(vk == 0x27));
+                let Some(i) = cur else { return true };
+                let (right, open, up) = (vk == 0x27, l.rows[i].expand, l.parent(i));
+                if right && open == Some(false) {
+                    self.toggle_row(i, Some(true));
+                } else if !l.cell_step(right) && !right {
+                    match up {
+                        Some(p) => l.select(p, false, false),
+                        None => self.toggle_row(i, Some(false)),
+                    }
                 }
             }
-            0x0D => {
+            0x0D | 0x20 if l.big => {
                 if let Some(i) = cur {
-                    self.toggle_row(i, None);
+                    if l.rows[i].expand.is_some() {
+                        l.cell = None;
+                        self.toggle_row(i, None);
+                    } else if vk == 0x0D {
+                        self.enter = true;
+                    }
                 }
             }
             0x41 if ctrl && multi => l.sel = l.rows.iter().map(|r| r.key).collect(),
             0x2E if page != Page::Startup => self.cmd(Cmd::EndTask),
             0x43 if ctrl => self.cmd(Cmd::CopyRow),
-            27 => l.sel.clear(),
             0x5D => self.context(None),
             0x79 if shift => self.context(None),
             _ => return false,
         }
         FOCUS.with(|f| f.set(!matches!(vk, 27)));
         if let Some(l) = self.list_mut() {
-            l.relayout();
+            l.set_ring(vk != 27);
             if let Some(i) = l.focus.and_then(|k| l.row_of(k)).filter(|_| l.head.is_none()) {
                 l.reveal(i);
             }
@@ -2786,17 +2889,21 @@ impl App {
         if self.page == Page::Performance {
             return self.perf_menu();
         }
-        let multi = self.page == Page::Details;
         let mut hdr = None;
+        let Some(l) = self.list() else { return };
+        let stuck = match l.hit(x, y) {
+            Hit::Row(i, _) if l.rows[i].kind == Kind::Group && at.is_some() => return,
+            Hit::Row(i, _) => self.stuck(i),
+            _ => false,
+        };
         let Some(l) = self.list_mut() else { return };
         let mut pos = None;
         if at.is_some() {
             match l.hit(x, y) {
                 Hit::Header(c) | Hit::Edge(c) => hdr = Some(c),
                 Hit::Row(i, _) | Hit::Expander(i) => {
-                    if !(multi && l.sel.contains(&l.rows[i].key)) {
-                        l.select(i, false, false);
-                    }
+                    l.press(i, true, stuck);
+                    l.set_ring(true);
                 }
                 _ => return,
             }
@@ -2950,7 +3057,7 @@ impl App {
             }
             Page::Users => {
                 let Some(u) = self.sel_user() else {
-                    return self.model.groups.get(sub).and_then(|g| Some(self.proc_menu(s.procs.get(g.main)?, g.wins.len(), g.procs.len() > 1, fold))).unwrap_or_default();
+                    return s.procs.get(sub).map(|p| self.proc_menu(p, s.wins.iter().filter(|w| w.pid == p.pid).count(), false, fold)).unwrap_or_default();
                 };
                 let me = u.id == users::current();
                 let all = !me && self.elevated;

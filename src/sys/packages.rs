@@ -1,15 +1,22 @@
 //! Packaged (MSIX/UWP) app metadata read straight from the package manifest.
 use super::util::*;
+use std::collections::HashMap;
+use std::ffi::c_void;
 use std::sync::Arc;
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{IUnknown, Interface, BOOL, GUID, HRESULT, PCWSTR, PWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Storage::Packaging::Appx::*;
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore;
+use windows::Win32::UI::Shell::*;
 
 pub struct Package {
     pub full: String,
     pub dir: String,
     pub display: String,
     pub publisher: String,
+    /// The display name depends on the language.
+    pub named: bool,
     manifest: String,
 }
 
@@ -42,12 +49,26 @@ impl Package {
             }
             let dir = from_wide(&b);
             let manifest = std::fs::read_to_string(format!("{dir}\\AppxManifest.xml")).ok()?;
-            let mut p = Package { full: full.into(), dir, display: String::new(), publisher: String::new(), manifest };
+            let mut p = Package { full: full.into(), dir, display: String::new(), publisher: String::new(), named: false, manifest };
             let props = p.manifest.split("<Properties").nth(1).and_then(|s| s.split("</Properties").next()).unwrap_or("").to_string();
-            p.display = p.res(&elem(&props, "DisplayName").unwrap_or_default());
+            let name = elem(&props, "DisplayName").unwrap_or_default();
+            p.named = name.starts_with("ms-resource:");
+            p.display = p.res(&name);
             p.publisher = p.res(&elem(&props, "PublisherDisplayName").unwrap_or_default());
             Some(Arc::new(p))
         }
+    }
+    /// Whether the program is a part of this package. Others, WebView2 for one, run
+    /// under the identity of the package that started them.
+    pub fn holds(&self, exe: &str) -> bool {
+        let w = wide(&self.full);
+        let mut b = [0u16; 1024];
+        let mut l = b.len() as u32;
+        // Where the files are, which for a package around a classic program is not where its manifest is.
+        let r = unsafe { GetPackagePathByFullName2(PCWSTR(w.as_ptr()), PackagePathType_Effective, &mut l, Some(PWSTR(b.as_mut_ptr()))) };
+        let dir = if r == ERROR_SUCCESS { from_wide(&b) } else { self.dir.clone() };
+        let (dir, exe) = (dir.trim_end_matches('\\').to_lowercase(), exe.to_lowercase());
+        !dir.is_empty() && exe.strip_prefix(&dir).is_some_and(|r| r.starts_with('\\'))
     }
     fn identity(&self) -> &str {
         self.full.split('_').next().unwrap_or("")
@@ -72,10 +93,16 @@ impl Package {
         }
         String::new()
     }
+    fn apps(&self) -> impl Iterator<Item = &str> {
+        self.manifest.split("<Application ").skip(1).map(|a| a.split("</Application>").next().unwrap_or(a))
+    }
+    /// How many of its apps the Start menu lists.
+    fn listed(&self) -> usize {
+        self.apps().filter(|a| a.split("VisualElements").nth(1).and_then(|v| attr(v.split('>').next()?, "AppListEntry")).as_deref() != Some("none")).count()
+    }
     fn app(&self, exe: &str) -> Option<&str> {
-        let apps = self.manifest.split("<Application ").skip(1).map(|a| a.split("</Application>").next().unwrap_or(a));
         let mut first = None;
-        for a in apps {
+        for a in self.apps() {
             first.get_or_insert(a);
             if attr(&format!(" {}", a.split('>').next().unwrap_or("")), "Executable").is_some_and(|e| {
                 let e = e.rsplit(['\\', '/']).next().unwrap_or("").to_ascii_lowercase();
@@ -93,29 +120,6 @@ impl Package {
     }
     pub fn app_id(&self, exe: &str) -> Option<String> {
         attr(&format!(" {}", self.app(exe)?.split('>').next()?), "Id")
-    }
-    /// Smallest logo asset of at least `px` pixels.
-    pub fn logo(&self, exe: &str, px: i32, dark: bool) -> Option<String> {
-        let v = self.app(exe)?.split("VisualElements").nth(1)?;
-        let rel = attr(v, "Square44x44Logo").or_else(|| attr(v, "Square30x30Logo")).or_else(|| attr(v, "Square150x150Logo"))?;
-        let full = format!("{}\\{}", self.dir, rel.replace('/', "\\"));
-        let (d, f) = full.rsplit_once('\\')?;
-        let stem = f.rsplit_once('.').map_or(f, |x| x.0).to_ascii_lowercase();
-        let mut best: Option<(i32, String)> = None;
-        for e in std::fs::read_dir(d).ok()?.flatten() {
-            let n = e.file_name().to_string_lossy().to_ascii_lowercase();
-            if !n.starts_with(&stem) || !n.ends_with(".png") || n.contains("contrast-") {
-                continue;
-            }
-            let num = |k: &str| n.split(k).nth(1).and_then(|s| s.split(|c: char| !c.is_ascii_digit()).next()).and_then(|s| s.parse::<i32>().ok());
-            let sz = num("targetsize-").or_else(|| num("scale-").map(|s| 44 * s / 100)).unwrap_or(44);
-            let mut score = if sz >= px { (sz - px) * 4 } else { (px - sz) * 40 };
-            score += if n.contains("altform-unplated") && dark || n.contains("altform-lightunplated") && !dark { 0 } else if n.contains("unplated") { 2 } else { 3 };
-            if best.as_ref().is_none_or(|b| score < b.0) {
-                best = Some((score, e.path().to_string_lossy().into_owned()));
-            }
-        }
-        best.map(|b| b.1)
     }
     /// (display name, executable path) of a startup task by id.
     pub fn startup_task(&self, id: &str) -> Option<(String, String)> {
@@ -154,33 +158,147 @@ pub fn by_family(pfn: &str) -> Option<Arc<Package>> {
     }
 }
 
-/// The name the Start menu lists a program or app id under.
-pub fn start_name(path: &str) -> Option<String> {
-    use windows::Win32::UI::Shell::*;
+/// What Task Manager tells packaged apps apart by: the package, or if the Start menu lists
+/// several apps of it the one the id is of. None for other programs.
+pub fn identity(id: &str) -> Option<String> {
+    let w = wide(id);
+    let (mut f, mut a) = ([0u16; 128], [0u16; 128]);
+    let (mut fl, mut al) = (f.len() as u32, a.len() as u32);
+    let r = unsafe { ParseApplicationUserModelId(PCWSTR(w.as_ptr()), &mut fl, Some(PWSTR(f.as_mut_ptr())), &mut al, Some(PWSTR(a.as_mut_ptr()))) };
+    let f = from_wide(&f);
+    (r == ERROR_SUCCESS).then(|| if by_family(&f).is_some_and(|p| p.listed() > 1) { id.to_string() } else { f })
+}
+
+/// Asks Windows which app a process belongs to and what that app is called, as Task Manager does.
+pub struct Apps {
+    ids: IUnknown,
+    items: IUnknown,
+    known: HashMap<String, String>,
+}
+impl Apps {
+    pub fn new() -> Option<Apps> {
+        const APP_RESOLVER: GUID = GUID::from_u128(0x660b90c8_73a9_4b58_8cae_355b7f55341b);
+        const RESOLVER: GUID = GUID::from_u128(0xde25675a_72de_44b4_9373_05170450c140);
+        const START_ITEMS: GUID = GUID::from_u128(0x02c5ccf3_805f_4654_a7b7_340a74335365);
+        unsafe {
+            let u: IUnknown = CoCreateInstance(&APP_RESOLVER, None, CLSCTX_INPROC_SERVER | CLSCTX_INPROC_HANDLER).ok()?;
+            let get = |id: &GUID| {
+                let mut p = std::ptr::null_mut();
+                u.query(id, &mut p).ok().ok()?;
+                (!p.is_null()).then(|| IUnknown::from_raw(p))
+            };
+            Some(Apps { ids: get(&RESOLVER)?, items: get(&START_ITEMS)?, known: HashMap::new() })
+        }
+    }
+    /// Id of the app a process says it is, or the one Windows gives it for its path.
+    pub fn id(&self, pid: u32) -> Option<String> {
+        type F = unsafe extern "system" fn(*mut c_void, u32, *mut PWSTR, *mut BOOL, *mut BOOL, *mut BOOL) -> HRESULT;
+        let mut s = PWSTR::null();
+        // SAFETY: GetAppIDForProcess is the seventh method of the interface asked for above.
+        unsafe {
+            let f: F = method(&self.ids, 6);
+            f(self.ids.as_raw(), pid, &mut s, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()).ok().ok()?;
+        }
+        take(s)
+    }
+    /// What the Start menu calls an app; empty when it does not know it.
+    pub fn name(&mut self, id: &str) -> &str {
+        if !self.known.contains_key(id) {
+            let n = self.look_up(id).unwrap_or_default();
+            self.known.insert(id.into(), n);
+        }
+        &self.known[id]
+    }
+    fn look_up(&self, id: &str) -> Option<String> {
+        const LONG_NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86d40b4d_9069_443c_819a_2a54090dccec), pid: 11 };
+        const NAME: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0xb725f130_47ef_101a_a5f1_02608c9eebac), pid: 10 };
+        let s = self.item(id)?;
+        [LONG_NAME, NAME].iter().find_map(|k| text(&s, k))
+    }
+    fn item(&self, id: &str) -> Option<IPropertyStore> {
+        type F = unsafe extern "system" fn(*mut c_void, u32, PCWSTR, *const GUID, *mut *mut c_void) -> HRESULT;
+        let (w, mut p) = (wide(id), std::ptr::null_mut());
+        // SAFETY: GetItem is the fifth method, and gives the kind of object it is asked for.
+        unsafe {
+            let f: F = method(&self.items, 4);
+            f(self.items.as_raw(), 0, PCWSTR(w.as_ptr()), &IPropertyStore::IID, &mut p).ok().ok()?;
+            (!p.is_null()).then(|| IPropertyStore::from_raw(p))
+        }
+    }
+}
+fn text(s: &IPropertyStore, k: &PROPERTYKEY) -> Option<String> {
+    unsafe { s.GetValue(k) }.ok().map(|v| v.to_string()).filter(|v| !v.is_empty())
+}
+/// File of a packaged app's logo, picked by the resource system of Windows for the
+/// scale and contrast in use, as Task Manager has it done.
+pub fn logo(id: &str) -> Option<String> {
+    const PATH: PROPERTYKEY = PROPERTYKEY { fmtid: GUID::from_u128(0x86d40b4d_9069_443c_819a_2a54090dccec), pid: 2 };
+    const fn package(pid: u32) -> PROPERTYKEY {
+        PROPERTYKEY { fmtid: GUID::from_u128(0x9f4c2855_9f79_4b39_a8d0_e1d42de1d5f3), pid }
+    }
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+    let s = Apps::new()?.item(id)?;
+    let (p, dir) = (text(&s, &PATH)?, text(&s, &package(15))?);
+    if let Some(f) = p.strip_prefix("file://") {
+        return Some(f.trim_start_matches('/').into());
+    }
+    let f = text(&s, &package(21)).and_then(|full| resource(&full, &p)).unwrap_or(p);
+    Some(if f.contains(':') { f } else { format!("{}\\{}", dir.trim_end_matches('\\'), f.replace('/', "\\")) })
+}
+/// Which of a package's files stands for `name` here.
+fn resource(full: &str, name: &str) -> Option<String> {
+    const MANAGER: GUID = GUID::from_u128(0xdbce7e40_7345_439d_b12c_114a11819a09);
+    const IMANAGER: GUID = GUID::from_u128(0x130a2f65_2be7_4309_9a58_a9052ff2b61c);
+    const CONTEXT: GUID = GUID::from_u128(0xe3c22b30_8502_4b2f_9133_559674587e51);
+    const MAP: GUID = GUID::from_u128(0x6e21e72b_b9b0_42ae_a686_983cf784edcd);
+    type Open = unsafe extern "system" fn(*mut c_void, PCWSTR) -> HRESULT;
+    type Get = unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT;
+    type Copy = unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HRESULT;
+    type Set = unsafe extern "system" fn(*mut c_void, u32) -> HRESULT;
+    type File = unsafe extern "system" fn(*mut c_void, *mut c_void, PCWSTR, *mut PWSTR) -> HRESULT;
+    let (full, name) = (wide(full), wide(name.strip_prefix("ms-appx:///").unwrap_or(name)));
+    let new = |f: &dyn Fn(*mut *mut c_void) -> HRESULT| {
+        let mut p = std::ptr::null_mut();
+        f(&mut p).ok().ok()?;
+        // SAFETY: a call that succeeds hands over an object.
+        (!p.is_null()).then(|| unsafe { IUnknown::from_raw(p) })
+    };
+    // SAFETY: the places and kinds of the methods are those Task Manager uses.
+    unsafe {
+        let u: IUnknown = CoCreateInstance(&MANAGER, None, CLSCTX_INPROC_SERVER).ok()?;
+        let m = new(&|p| u.query(&IMANAGER, p))?;
+        method::<Open>(&m, 5)(m.as_raw(), PCWSTR(full.as_ptr())).ok().ok()?;
+        let map = new(&|p| method::<Get>(&m, 7)(m.as_raw(), &MAP, p))?;
+        let all = new(&|p| method::<Get>(&m, 9)(m.as_raw(), &CONTEXT, p))?;
+        let cx = new(&|p| method::<Copy>(&all, 22)(all.as_raw(), p))?;
+        let _ = method::<Set>(&cx, 16)(cx.as_raw(), 0);
+        let mut s = PWSTR::null();
+        method::<File>(&map, 8)(map.as_raw(), cx.as_raw(), PCWSTR(name.as_ptr()), &mut s).ok().ok()?;
+        take(s)
+    }
+}
+/// # Safety
+/// `F` must be what is at place `n` of the object's method table.
+unsafe fn method<F: Copy>(o: &IUnknown, n: usize) -> F {
+    unsafe { *(*(o.as_raw() as *const *const F)).add(n) }
+}
+fn take(p: PWSTR) -> Option<String> {
+    if p.is_null() {
+        return None;
+    }
+    unsafe {
+        let s = p.to_string().ok();
+        CoTaskMemFree(Some(p.0 as _));
+        s.filter(|s| !s.is_empty())
+    }
+}
+/// A file's name as Explorer shows it, so with or without `.exe`.
+pub fn shell_name(path: &str) -> Option<String> {
+    let w = wide(path);
     if path.is_empty() {
         return None;
     }
-    // Ids of desktop programs are their path, with well-known folders by GUID.
-    let low = path.to_lowercase();
-    if low.ends_with("\\explorer.exe") {
-        return start_name("Microsoft.Windows.Explorer");
-    }
-    let id = [
-        ("%SystemRoot%\\System32", "{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}"),
-        ("%SystemRoot%\\SysWOW64", "{D65231B0-B2F1-4857-A4CE-A8E7C6EA7D27}"),
-        ("%SystemRoot%", "{F38BF404-1D43-42F2-9305-67DE0B28FC23}"),
-        ("%ProgramFiles(x86)%", "{7C5A40EF-A0FB-4BFC-874A-C0F2E0B9FA8E}"),
-        ("%ProgramW6432%", "{6D809377-6AF0-444B-8957-A3773F02200E}"),
-    ]
-    .iter()
-    .find_map(|(d, g)| below(path, &expand(d)).map(|r| format!("{g}{r}")))
-    .unwrap_or_else(|| path.to_string());
-    let w = wide(&format!("shell:AppsFolder\\{id}"));
-    unsafe {
-        SHCreateItemFromParsingName::<_, _, IShellItem>(windows::core::PCWSTR(w.as_ptr()), None).and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY)).ok().map(|p| {
-            let s = p.to_string().unwrap_or_default();
-            windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as _));
-            s
-        })
-    }
+    unsafe { SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(w.as_ptr()), None).and_then(|i| i.GetDisplayName(SIGDN_NORMALDISPLAY)).ok().and_then(take) }
 }

@@ -268,7 +268,7 @@ fn paths_are_split_where_the_folder_ends() {
     assert_eq!((below("C:\\Windows2\\x", "C:\\Windows"), below("C:\\W", "C:\\Windows"), below("C:\\Window\u{130}\\x", "C:\\Windows")), (None, None, None));
     // Its lower case is longer.
     let p = format!("{}\\\u{130}\u{1e9e}\u{1e9e}\u{1e9e}\\none.exe", expand_windows());
-    let _ = packages::start_name(&p);
+    let _ = packages::shell_name(&p);
 }
 fn expand_windows() -> String {
     util::expand("%SystemRoot%")
@@ -641,4 +641,239 @@ fn motion_follows_the_winui_definitions() {
         frame();
     }
     assert!(gear(g) == 0.0 && !busy());
+}
+
+#[test]
+fn browsers_name_their_processes() {
+    use crate::model::role;
+    use work::{parse, Host, Kind};
+    assert_eq!(parse("WorkUnit|1|12304|1000|WebView2 Manager"), Some((12304, (Kind::Browser, 1), "WebView2 Manager")));
+    // Titles of pages have bars of their own.
+    assert_eq!(parse("WorkUnit|10|25640|1005|WebView2: Store | Download & Play"), Some((25640, (Kind::Page, 10), "WebView2: Store | Download & Play")));
+    for bad in ["", "WorkUnit", "WorkUnit|1|0|1000|x", "WorkUnit|1|5|77|x", "WorkUnit|1|5|1000|", "WorkUnit|1|5|1000", "Other|1|5|1000|x"] {
+        assert_eq!(parse(bad), None, "{bad}");
+    }
+    // A process with a page and a frame goes by the page.
+    assert!(Kind::Page < Kind::Frame && Kind::Frame < Kind::Worker);
+    let name = |h, c| role(h, c).map(|r| r.1);
+    assert_eq!(name(Host::WebView, "x.exe --type=crashpad-handler --a").as_deref(), Some("Crashpad"));
+    assert_eq!(name(Host::Edge, "x.exe --type=utility --utility-sub-type=network.mojom.NetworkService --a").as_deref(), Some("Utility: Network Service"));
+    assert_eq!(name(Host::Edge, "x.exe --type=renderer --extension-process").as_deref(), Some("Extension"));
+    assert_eq!(name(Host::Edge, "x.exe --profile-directory=Default").as_deref(), Some("Browser"));
+    assert_eq!(name(Host::Edge, "x.exe"), None);
+}
+/// A closed group, an open one with two rows, and one more.
+fn family(name: &'static str) -> List {
+    let mut l = List::new(name, PROC_COLS, true, c::NAME, false, &Settings::default());
+    let row = |key, kind, expand| Row { key, kind, expand, idx: 0, sub: 0 };
+    let v = vec![row(1, Kind::Item, Some(false)), row(2, Kind::Item, Some(true)), row(3, Kind::Child, None), row(4, Kind::Child, None), row(5, Kind::Item, None)];
+    l.set_rows(v, vec![]);
+    l
+}
+#[test]
+fn rows_inside_a_group_can_be_picked() {
+    for page in ["processes", "users"] {
+        let mut l = family(page);
+        l.press(3, false, false);
+        assert_eq!(l.sel, [2], "the group comes first");
+        l.press(3, false, true);
+        assert_eq!(l.sel, [2], "it does not respond");
+        l.press(3, false, false);
+        assert_eq!(l.sel, [4]);
+        l.press(2, false, false);
+        assert_eq!(l.sel, [3], "from one to its neighbour");
+        l.press(4, false, false);
+        l.press(2, false, false);
+        assert_eq!(l.sel, [2], "coming from elsewhere, the group again");
+        // The group's own row is out of sight: nothing moves under the mouse.
+        l.place(crate::gfx::Rect::new(0, 0, 900, 49 + 28), 1.0);
+        (l.scroll, l.sel) = (84, vec![]);
+        l.press(3, false, false);
+        assert_eq!((l.scroll, &l.sel[..]), (84, &[2][..]));
+        // The menu is for the very row under the mouse.
+        l.sel.clear();
+        l.press(3, true, false);
+        assert_eq!(l.sel, [4]);
+    }
+}
+#[test]
+fn a_group_is_lit_whole_or_by_the_row() {
+    let mut l = family("processes");
+    // Lit with the group, by itself, or both. Every line was seen in the real one.
+    let lit = |l: &List| (0..5).map(|i| match l.glow(i) { (false, false) => '.', (true, false) => 'G', (false, true) => 'r', _ => 'B' }).collect::<String>();
+    l.hover = Some(3);
+    assert_eq!(lit(&l), ".GGG.", "over a row, a click would get the group");
+    l.press(3, false, false);
+    assert_eq!(lit(&l), ".GGB.", "picked; now it would get the row");
+    l.hover = Some(0);
+    assert_eq!(lit(&l), "GGGG.");
+    l.hover = Some(2);
+    assert_eq!(lit(&l), ".GBG.");
+    l.press(2, false, false);
+    assert_eq!(lit(&l), ".GBG.", "the group stays lit around the row");
+    l.hover = Some(3);
+    assert_eq!(lit(&l), ".GBB.");
+    l.hover = Some(1);
+    assert_eq!(lit(&l), ".GBG.");
+    l.hover = Some(0);
+    assert_eq!(lit(&l), "G.r..");
+    l.hover = None;
+    assert_eq!(lit(&l), "..r..");
+}
+#[test]
+fn the_edge_beside_a_groups_rows_is_the_groups() {
+    use crate::list::Hit;
+    let mut l = family("processes");
+    l.place(crate::gfx::Rect::new(0, 0, 900, 600), 1.0);
+    let at = |l: &List, x, row: i32| match l.hit(x, 49 + 28 * row + 14) { Hit::Row(i, _) => i as i32, Hit::Expander(i) => 100 + i as i32, _ => -1 };
+    assert_eq!([at(&l, 10, 3), at(&l, 29, 3), at(&l, 30, 3)], [1, 1, 3]);
+    assert_eq!([at(&l, 20, 1), at(&l, 20, 2)], [101, 1], "the arrow is beside the first row only");
+    let right = l.col_rects().last().map(|c| c.1 + c.2).unwrap();
+    assert_eq!([at(&l, right - 1, 0), at(&l, right, 0)], [0, -1], "rows end with their columns");
+}
+#[test]
+fn the_focus_border_goes_around_the_whole_group() {
+    let mut l = family("processes");
+    l.place(crate::gfx::Rect::new(0, 0, 900, 600), 1.0);
+    let hs = |l: &List| [0, 1, 2, 3, 4].map(|i| l.row_rect(i).h);
+    l.press(1, false, false);
+    assert_eq!(hs(&l), [28; 5]);
+    assert!(l.set_ring(true));
+    assert_eq!(hs(&l), [28, 29, 28, 29, 28]);
+    l.press(2, false, false);
+    assert_eq!(hs(&l), [28, 28, 30, 28, 28]);
+}
+#[test]
+fn the_arrow_keys_go_through_the_cells_of_a_row() {
+    let mut l = family("processes");
+    l.place(crate::gfx::Rect::new(0, 0, 300, 600), 1.0);
+    let on: Vec<u16> = l.col_rects().iter().map(|c| c.0).collect();
+    l.press(1, false, false);
+    l.set_ring(true);
+    assert!(!l.cell_step(false), "already the whole row");
+    for id in &on[1..] {
+        assert!(l.cell_step(true));
+        assert_eq!(l.cell, Some(*id));
+        let c = l.col_rects().into_iter().find(|c| c.0 == *id).unwrap();
+        assert!(c.1 >= 0 && c.1 + c.2 <= 300, "scrolled into view");
+    }
+    assert!(!l.cell_step(true) && l.cell == on.last().copied());
+    l.relayout();
+    assert_eq!(l.row_rect(1).h, 28, "a cell's border takes no room");
+    l.step(1, false, false);
+    assert_eq!((&l.sel[..], l.cell), (&[3][..], None), "another row, as a whole");
+    l.cell_step(true);
+    l.press(2, false, false);
+    assert_eq!(l.cell, None, "as after a click on the same one");
+    assert_eq!([l.parent(2), l.parent(1), l.parent(4)], [Some(1), None, None]);
+}
+#[test]
+fn clicking_off_a_row_takes_its_border_away() {
+    let eng = crate::engine::start(250, 16);
+    let mut a = crate::app::App::new(eng, Settings::default(), crate::settings::Page::Processes, 1.0);
+    a.resize(1100, 746);
+    a.go(crate::settings::Page::Processes);
+    let t = std::time::Instant::now();
+    let i = loop {
+        a.on_snap();
+        a.rebuild();
+        a.layout();
+        if let Some(i) = (0..12).find(|&i| a.spots(i).is_some_and(|s| s.0.expand == Some(false))) {
+            break i;
+        }
+        assert!(t.elapsed().as_secs() < 20, "nothing to open");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    let (_, y, x, off) = a.spots(i).unwrap();
+    assert!(a.try_click(x + 100, y));
+    assert!(!a.try_click(off, y), "beside the columns");
+    assert!(a.try_click(x + 100, y));
+    assert!(!a.try_click(x + 100, 5), "outside the list");
+    assert!(a.try_click(x + 100, y));
+    assert!(!a.try_click(x + 20, y), "on its arrow");
+    assert_eq!(a.spots(i).unwrap().0.expand, Some(true));
+}
+#[test]
+fn which_windows_make_an_app() {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    use crate::engine::wanted;
+    let (tool, still, app) = (WS_EX_TOOLWINDOW.0, WS_EX_NOACTIVATE.0, WS_EX_APPWINDOW.0);
+    assert!(wanted(0, false) && wanted(app | tool, false) && wanted(app, true));
+    assert!(!wanted(tool, false) && !wanted(still, false) && !wanted(0, true));
+}
+#[test]
+fn open_groups_list_windows_then_processes_or_services() {
+    let e = crate::engine::start(1000, 16);
+    let s = loop {
+        if let Some(s) = e.snap.lock().unwrap().take() {
+            break s;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    };
+    let mut m = crate::model::Model::default();
+    m.build(&s);
+    m.open = m.groups.iter().map(|g| g.key).collect();
+    let mut l = List::new("processes", PROC_COLS, true, c::NAME, false, &Settings::default());
+    m.rows(&s, &mut l, true, "");
+    for (i, g) in m.groups.iter().enumerate() {
+        let kids: Vec<u32> = l.rows.iter().filter(|r| r.idx as usize == i && r.kind == Kind::Child).map(|r| r.sub >> 30).collect();
+        let want = if g.pack || g.procs.len() > 1 { vec![1; g.procs.len()] } else { [vec![2; g.wins.len()], vec![3; g.services.len()]].concat() };
+        assert_eq!(kids, want, "{}", g.title);
+    }
+    let mut keys: Vec<u64> = l.rows.iter().map(|r| r.key).collect();
+    keys.sort();
+    keys.dedup();
+    assert_eq!(keys.len(), l.rows.len(), "every row is its own");
+}
+#[test]
+fn a_description_loses_what_looks_like_an_extension() {
+    assert_eq!(["PowerToys.Run", "PowerToys.Peek.UI", "Node.js", "Blip", ".hidden", "a.b: c"].map(stem), ["PowerToys", "PowerToys.Peek", "Node", "Blip", ".hidden", "a"]);
+}
+#[test]
+fn only_packaged_apps_have_an_identity() {
+    assert_eq!(packages::identity("Chrome.Default"), None);
+    assert_eq!(packages::identity("Nobody.Nothing_8wekyb3d8bbwe!App").as_deref(), Some("Nobody.Nothing_8wekyb3d8bbwe"));
+}
+/// Processes started one after the other: pid, parent, image, package, 1 for a window that
+/// makes an app and 2 for one that does not. Gives title, kind, whether it folds and the pids.
+fn groups(v: &[(u32, u32, &str, &str, u8)]) -> Vec<(String, u8, bool, Vec<u32>)> {
+    use crate::engine::{AppWin, Snap, ICON_WINDOW};
+    let me = find(std::process::id()).unwrap();
+    let procs = v.iter().map(|x| {
+        let dir = if x.2 == "explorer.exe" { "C:\\Windows" } else if ["svchost.exe", "conhost.exe", "sihost.exe"].contains(&x.2) { "C:\\Windows\\System32" } else { "C:\\x" };
+        let st = mk_static(x.0, x.0 as i64, x.2.into(), format!("{dir}\\{}", x.2));
+        let _ = st.pack.set(x.3.into());
+        Proc { st, pid: x.0, ppid: x.1, suspended: false, eco: false, unit: None, ..me.clone() }
+    });
+    let wins = v.iter().filter(|x| x.4 == 1).map(|x| AppWin { hwnd: x.0 as isize, pid: x.0, title: "w".into(), hung: false, icon: Arc::new(ICON_WINDOW.into()) });
+    let s = Snap {
+        procs: Arc::new(procs.collect()), wins: Arc::new(wins.collect()), shown: Arc::new(v.iter().filter(|x| x.4 > 0).map(|x| x.0).collect()),
+        services: Default::default(), sessions: Default::default(), perf: Default::default(), rates: true,
+    };
+    let mut m = crate::model::Model::default();
+    m.build(&s);
+    let mut l = List::new("processes", PROC_COLS, true, c::NAME, false, &Settings::default());
+    m.rows(&s, &mut l, true, "");
+    m.groups.iter().enumerate().map(|(i, g)| (g.title.clone(), g.kind, l.rows.iter().any(|r| r.kind == Kind::Item && r.idx as usize == i && r.expand.is_some()), g.procs.iter().map(|&p| s.procs[p].pid).collect())).collect()
+}
+#[test]
+fn processes_join_what_started_them() {
+    // Another program with a window of any kind stands alone, the same program never does.
+    let g = groups(&[(100, 9, "a.exe", "", 1), (101, 100, "b.exe", "", 0), (102, 101, "c.exe", "", 2), (103, 100, "a.exe", "", 2), (104, 101, "d.exe", "", 0)]);
+    assert_eq!(g, [("a.exe (4)".into(), 0, true, vec![100, 101, 103, 104]), ("c.exe".into(), 1, false, vec![102])]);
+    // An older process was not started by whoever has its parent's number now.
+    assert_eq!(groups(&[(100, 200, "a.exe", "", 0), (200, 9, "b.exe", "", 0)]).len(), 2);
+}
+#[test]
+fn parts_of_windows_stand_alone() {
+    let g = groups(&[(100, 9, "explorer.exe", "", 0), (101, 100, "a.exe", "", 0), (102, 101, "conhost.exe", "", 0), (103, 9, "svchost.exe", "", 0), (104, 103, "b.exe", "", 0)]);
+    assert_eq!(g.iter().map(|g| (g.1, g.3.clone())).collect::<Vec<_>>(), [(2, vec![100]), (1, vec![101]), (2, vec![102]), (2, vec![103]), (1, vec![104])]);
+    assert_eq!(groups(&[(100, 9, "explorer.exe", "", 1)])[0].1, 0);
+}
+#[test]
+fn packaged_apps_are_one_group_whoever_started_them() {
+    let g = groups(&[(100, 9, "svchost.exe", "", 0), (101, 100, "RuntimeBroker.exe", "p", 0), (102, 100, "app.exe", "p", 1), (103, 102, "node.exe", "", 0), (104, 100, "dllhost.exe", "q", 0), (105, 104, "Notepad.exe", "p", 1)]);
+    let g: Vec<_> = g.into_iter().skip(1).collect();
+    // One process alone can be opened too, and is not counted.
+    assert_eq!(g, [("app.exe (3)".into(), 0, true, vec![102, 101, 103]), ("dllhost.exe".into(), 1, true, vec![104]), ("Notepad.exe".into(), 0, true, vec![105])]);
 }

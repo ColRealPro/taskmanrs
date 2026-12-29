@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use windows::Win32::Storage::FileSystem::*;
 
-const VERSION: u32 = 1;
+const VERSION: u32 = 4;
 const MAX: usize = 1500;
 
 #[derive(Clone, Default, PartialEq)]
@@ -16,7 +16,7 @@ pub struct Entry {
     /// Filled in by `put`
     pub stamp: u64,
     pub info: FileInfo,
-    /// Name in the Start menu
+    /// What the program goes by
     pub app: String,
     pub icon: Option<Pix>,
 }

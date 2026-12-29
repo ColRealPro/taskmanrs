@@ -39,7 +39,7 @@ impl Hist {
 }
 
 // ---- perflib v2 -----------------------------------------------------------
-// The GPU counters come straight from the kernel providers via
+// The GPU counters (and the names in work.rs) come straight from their providers via
 // the consumer API that PDH itself sits on, without loading PDH.
 
 #[link(name = "advapi32")]
@@ -117,7 +117,7 @@ impl Counter {
         None
     }
     /// Visit (instance name as UTF-16, value).
-    fn each(&mut self, mut f: impl FnMut(&[u16], u64)) -> Option<()> {
+    pub fn each(&mut self, mut f: impl FnMut(&[u16], u64)) -> Option<()> {
         let b = self.query()?;
         let u = |o: usize| b.get(o..o + 4).map(|x| u32::from_le_bytes(x.try_into().unwrap()));
         if u(48)? != 0 || u(52)? != 4 {

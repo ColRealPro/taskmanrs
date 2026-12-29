@@ -55,6 +55,7 @@ pub fn with<R>(f: impl FnOnce(&mut App) -> R) -> Option<R> {
         a.active = ACTIVE.get();
         a.inv();
     }
+    a.settle();
     if a.visible != SHOWN.get() {
         a.visible = SHOWN.get();
         if a.visible {
@@ -564,6 +565,9 @@ unsafe extern "system" fn wndproc(h: HWND, m: u32, wp: WPARAM, lp: LPARAM) -> LR
                 if with(|a| a.key(wp.0 as u16, down(VK_CONTROL), down(VK_SHIFT), alt)) == Some(true) {
                     return LRESULT(0);
                 }
+            }
+            WM_KEYUP => {
+                with(|a| a.key_up(wp.0 as u16, down(VK_SHIFT)));
             }
             WM_SYSCHAR if matches!(wp.0 as u8 | 32, b'e' | b'n' | b'v') => return LRESULT(0),
             WM_CHAR => {

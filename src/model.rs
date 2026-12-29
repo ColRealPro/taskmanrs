@@ -1,10 +1,11 @@
 //! Turns raw samples into the rows Task Manager shows.
-use crate::engine::{AppWin, Snap};
+use crate::engine::{AppWin, Snap, ICON_HOST, ICON_ROLE};
 use crate::list::*;
 use crate::settings::Settings;
 use crate::sys::perf::Perf;
 use crate::sys::procs::*;
 use crate::sys::util::*;
+use crate::sys::work::{self, Host};
 use crate::theme::Theme;
 use std::collections::{HashMap, HashSet};
 
@@ -215,6 +216,18 @@ pub struct Group {
     pub eco: bool,
     pub suspended: bool,
     pub hung: bool,
+    /// Made of the processes of a packaged app
+    pub pack: bool,
+}
+impl Group {
+    /// Whether there is anything to list under it. A packaged app always lists its processes.
+    fn folds(&self) -> bool {
+        self.lists() || !self.wins.is_empty() || !self.services.is_empty()
+    }
+    /// Whether it lists its processes rather than the windows or services of the only one.
+    fn lists(&self) -> bool {
+        self.pack || self.procs.len() > 1
+    }
 }
 pub const KINDS: [&str; 3] = ["Apps", "Background processes", "Windows processes"];
 pub const KIND1: [&str; 3] = ["App", "Background process", "Windows process"];
@@ -223,18 +236,23 @@ pub fn key(p: &Proc) -> u64 {
     (p.pid as u64) << 32 | (p.st.create >> 16) as u32 as u64
 }
 
-/// Images Windows itself owns: listed under "Windows processes" and never
-/// treated as the launcher of an app group.
-fn is_windows(p: &Proc) -> bool {
+/// Programs of Windows by the places Task Manager knows them at: whether they are listed
+/// under "Windows processes", and whether they neither join a group nor have others join them.
+pub fn system(p: &Proc) -> (bool, bool) {
     if p.pid <= 4 || p.pid >= PID_TRANSIENT || p.ppid == 4 {
-        return true;
+        return (true, true);
     }
-    const L: [&str; 18] = [
-        "csrss.exe", "dwm.exe", "explorer.exe", "lsaiso.exe", "lsass.exe", "lsm.exe", "ntoskrnl.exe", "registry", "secure system", "services.exe", "sihost.exe", "smss.exe", "svchost.exe",
-        "wininit.exe", "winlogon.exe", "userinit.exe", "logonui.exe", "system",
-    ];
-    let n = p.st.image.to_ascii_lowercase();
-    L.contains(&n.as_str()) && (p.st.path.is_empty() || p.st.path.to_ascii_lowercase().contains("\\windows\\"))
+    const CORE: [&str; 12] =
+        ["winlogon.exe", "wininit.exe", "csrss.exe", "lsass.exe", "smss.exe", "services.exe", "taskeng.exe", "taskhost.exe", "dwm.exe", "conhost.exe", "svchost.exe", "sihost.exe"];
+    let is = |a: &str| p.st.image.eq_ignore_ascii_case(a);
+    // Some do not tell where they are.
+    let at = |dir: &str| p.st.path.is_empty() || p.st.path.rsplit_once('\\').is_some_and(|d| d.0.to_ascii_lowercase().ends_with(dir));
+    if CORE.iter().any(|a| is(a)) && at("\\windows\\system32") || is("explorer.exe") && at("\\windows") {
+        (true, true)
+    } else {
+        let vital = (is("msmpeng.exe") || is("nissrv.exe")) && at("\\program files\\windows defender") || p.st.det.get().is_some_and(|d| d.vital);
+        (vital, is("werfault.exe") && at("\\windows\\system32"))
+    }
 }
 
 fn svc_group_name(g: &str) -> String {
@@ -277,44 +295,60 @@ fn svc_group_name(g: &str) -> String {
     .to_string()
 }
 
-/// Role of a Chromium-based child process, read off its command line.
-fn chromium_role(p: &Proc) -> Option<String> {
-    let i = p.st.image.to_ascii_lowercase();
-    if i != "msedge.exe" && i != "msedgewebview2.exe" {
-        return None;
-    }
-    let cmd = p.st.cmdline();
-    let arg = |k: &str| cmd.split(k).nth(1).map(|s| s.split([' ', '"']).next().unwrap_or(""));
-    Some(match arg("--type=") {
-        None => "Browser".into(),
-        Some("gpu-process") => "GPU Process".into(),
-        Some("crashpad-handler") => "Crashpad".into(),
-        Some("renderer") if cmd.contains("--extension-process") => "Extension".into(),
-        Some("renderer") => "Renderer".into(),
-        Some("utility") => {
-            let s = arg("--utility-sub-type=").and_then(|s| s.rsplit('.').next()).unwrap_or("");
-            let mut o = String::new();
-            for ch in s.chars() {
-                if ch.is_uppercase() && !o.is_empty() {
+/// What a browser's process is for, going by its command line. Task Manager's own
+/// list, in its order; only asked while the browser has not said it itself.
+pub fn role(host: Host, cmd: &str) -> Option<(work::Kind, String)> {
+    use work::Kind::*;
+    let has = |k: &str| cmd.contains(k);
+    let edge = host == Host::Edge;
+    let (k, n) = match () {
+        _ if edge && (has("--profile-directory=") || has("--single-argument")) => (Browser, "Browser"),
+        _ if has("--type=crashpad-handler") => (Crashpad, "Crashpad"),
+        _ if edge && has("--extension-process") => (Extension, "Extension"),
+        _ if has("--type=gpu-process") => (Gpu, "GPU Process"),
+        _ if edge && has("--type=ppapi") => (Extension, "Plugin"),
+        _ if has("--type=renderer") => (Renderer, "Renderer"),
+        _ if has("--type=utility") => {
+            let s = cmd.split("--utility-sub-type=").nth(1).and_then(|s| s.split([' ', '"']).next()).and_then(|s| s.rsplit('.').next()).unwrap_or("");
+            let mut o = String::from(if s.is_empty() { "Utility" } else { "Utility:" });
+            for (i, ch) in s.chars().enumerate() {
+                if ch.is_uppercase() || i == 0 {
                     o.push(' ');
                 }
                 o.push(ch);
             }
-            if o.is_empty() { "Utility".into() } else { format!("Utility: {o}") }
+            return Some((Utility, o));
         }
-        Some(_) => "Utility".into(),
-    })
+        _ if has(if edge { "--winrt-background-task-event=" } else { "--embedded-browser-webview=1" }) => (Utility, "Utility"),
+        _ => return None,
+    };
+    Some((k, n.into()))
 }
 pub fn proc_title(p: &Proc) -> String {
-    chromium_role(p).unwrap_or_else(|| nice(p))
+    let t = match (&p.unit, p.st.host) {
+        (Some(u), _) => u.title.clone(),
+        (_, Some(h)) => role(h, p.st.cmdline()).map_or_else(|| nice(p), |r| r.1),
+        _ => nice(p),
+    };
+    wow(p, t)
 }
-/// A lone executable without a description shows its bare file name.
-fn nice(p: &Proc) -> String {
-    let t = p.st.app_title();
-    if p.pid == 4 {
-        return "ntoskrnl".into();
+/// The pages of a program show its icon, and Edge's processes a symbol each.
+fn proc_icon(p: &Proc, dark: bool) -> u32 {
+    match (p.st.host, &p.unit) {
+        (Some(Host::WebView), Some(u)) => u.app.as_ref().and_then(|a| a.face()).or_else(|| p.st.face()).unwrap_or(0),
+        (Some(Host::Edge), u) => match u.as_ref().map(|u| u.kind).or_else(|| role(Host::Edge, p.st.cmdline()).map(|r| r.0)) {
+            Some(k) => ICON_ROLE + k.symbol() + 10 * dark as u32,
+            None => row_icon(p),
+        },
+        _ => row_icon(p),
     }
-    if p.st.file.get().is_some_and(|f| f.desc.is_empty()) { t.strip_suffix(".exe").unwrap_or(t).to_string() } else { t.to_string() }
+}
+fn nice(p: &Proc) -> String {
+    p.st.app_title().into()
+}
+/// 32-bit programs say so.
+fn wow(p: &Proc, t: String) -> String {
+    if p.st.det.get().is_some_and(|d| d.bits == "32 bit") { t + " (32 bit)" } else { t }
 }
 
 #[derive(Default)]
@@ -338,47 +372,45 @@ impl Model {
         for v in s.services.iter().filter(|v| v.pid != 0) {
             svcs.entry(v.pid).or_default().push(v);
         }
-        let win: Vec<bool> = ps.iter().map(is_windows).collect();
-        let parent: Vec<Option<usize>> = ps.iter().map(|p| by.get(&p.ppid).copied().filter(|&q| p.ppid != 0 && ps[q].st.create <= p.st.create && ps[q].pid != p.pid)).collect();
-        // Pass 1: chains of the same image collapse into their topmost process.
-        let mut root: Vec<usize> = (0..ps.len()).collect();
-        for i in 0..ps.len() {
-            let mut r = i;
-            let mut guard = 0;
-            while let Some(q) = parent[r].filter(|&q| !win[r] && !win[q] && ps[q].st.path == ps[r].st.path && !ps[r].st.path.is_empty() && guard < 64) {
-                r = q;
-                guard += 1;
+        let (win, alone): (Vec<bool>, Vec<bool>) = ps.iter().map(system).unzip();
+        let parent = |i: usize| by.get(&ps[i].ppid).copied().filter(|&q| ps[i].ppid != 0 && ps[q].st.create < ps[i].st.create);
+        // The processes of a packaged app belong together, whoever started them.
+        let mut packs: HashMap<&str, Vec<usize>> = HashMap::new();
+        for (i, p) in ps.iter().enumerate() {
+            if let Some(k) = p.st.pack().filter(|_| !alone[i] && p.st.image != "Notepad.exe") {
+                packs.entry(k).or_default().push(i);
             }
-            root[i] = r;
         }
-        let mut app = vec![false; ps.len()];
-        for i in wins.keys() {
-            app[root[*i]] = true;
+        let mut pack = vec![false; ps.len()];
+        packs.values().flatten().for_each(|&i| pack[i] = true);
+        let mut to: Vec<Option<usize>> = vec![None; ps.len()];
+        for v in packs.values_mut() {
+            v.sort_by_key(|&i| (ps[i].st.image == "RuntimeBroker.exe", ps[i].st.create));
+            v[1..].iter().for_each(|&i| to[i] = Some(v[0]));
+            to[v[0]] = parent(v[0]).filter(|&q| pack[q]);
         }
-        // Pass 2: windowless helpers join whatever launched them.
-        let mut dest: Vec<usize> = (0..ps.len()).collect();
-        for i in 0..ps.len() {
-            let mut r = i;
+        // Others join whatever started them, unless that is another program and they have a window of any kind.
+        for i in (0..ps.len()).filter(|&i| !alone[i] && !pack[i]) {
+            to[i] = parent(i).filter(|&q| !alone[q] && (ps[q].st.image == ps[i].st.image || !s.shown.contains(&ps[i].pid)));
+        }
+        let root = |mut i: usize| {
             for _ in 0..64 {
-                if root[r] != r || app[r] || win[r] {
-                    break;
-                }
-                let Some(q) = parent[r].filter(|&q| !win[q]) else { break };
-                r = root[q];
+                let Some(q) = to[i] else { break };
+                i = q;
             }
-            dest[i] = r;
-        }
+            i
+        };
         let mut idx: HashMap<usize, usize> = HashMap::new();
         let mut out: Vec<Group> = Vec::with_capacity(ps.len());
         for i in 0..ps.len() {
             if ps[i].pid == 0 || ps[i].st.image == "Memory Compression" || ps[i].st.image == "MemCompression" {
                 continue;
             }
-            let r = dest[root[i]];
+            let r = root(i);
             let g = *idx.entry(r).or_insert_with(|| {
                 out.push(Group {
-                    key: key(&ps[r]), title: String::new(), kind: if app[r] || win[r] && wins.contains_key(&r) { 0 } else if win[r] { 2 } else { 1 }, main: r, procs: Vec::new(), wins: Vec::new(), services: Vec::new(),
-                    sum: Sum::default(), trend: 0.0, eco: false, suspended: false, hung: false,
+                    key: key(&ps[r]), title: String::new(), kind: if win[r] { 2 } else { 1 }, main: r, procs: Vec::new(), wins: Vec::new(), services: Vec::new(),
+                    sum: Sum::default(), trend: 0.0, eco: false, suspended: false, hung: false, pack: pack[r],
                 });
                 out.len() - 1
             });
@@ -388,6 +420,7 @@ impl Model {
             g.eco |= ps[i].eco;
             g.suspended |= ps[i].suspended && ps[i].pid > 4 && !ps[i].pseudo();
             for w in wins.get(&i).into_iter().flatten() {
+                g.kind = 0;
                 g.hung |= w.hung;
                 g.wins.push((*w).clone());
             }
@@ -406,10 +439,10 @@ impl Model {
             } else {
                 // Explorer goes by its app name only while a folder is open.
                 let shell = g.wins.is_empty() && m.st.image.eq_ignore_ascii_case("explorer.exe");
-                g.title = match g.procs.len() {
-                    1 if shell => m.st.title().to_string(),
-                    1 => nice(m),
-                    n => format!("{} ({n})", if shell { m.st.title() } else { m.st.app_title() }),
+                g.title = match if g.lists() { g.procs.len() } else { g.wins.len() + sv.map_or(0, |v| v.len()) } {
+                    0 | 1 if shell => m.st.title().to_string(),
+                    0 | 1 => wow(m, nice(m)),
+                    n => format!("{} ({n})", if shell { m.st.title().into() } else { wow(m, nice(m)) }),
                 };
             }
             if let Some(v) = sv {
@@ -447,14 +480,19 @@ impl Model {
                 let n = order.iter().filter(|&&i| self.groups[i].kind == last).count();
                 rows.push(Row { key: u64::MAX - last as u64, kind: Kind::Group, expand: None, idx: last as u32, sub: n as u32 });
             }
-            let can = g.procs.len() > 1 || !g.wins.is_empty() || !g.services.is_empty();
+            let can = g.folds();
             let open = can && self.open.contains(&g.key);
             rows.push(Row { key: g.key, kind: Kind::Item, expand: can.then_some(open), idx: i as u32, sub: 0 });
             if !open {
                 continue;
             }
-            let mut n = 1;
-            if g.procs.len() > 1 {
+            // Windows belong to a process, and only one that stands for itself shows them.
+            if !g.lists() {
+                for (w, a) in g.wins.iter().enumerate() {
+                    rows.push(Row { key: 1 << 62 | a.hwnd as u64, kind: Kind::Child, expand: None, idx: i as u32, sub: w as u32 | 2 << 30 });
+                }
+            }
+            if g.lists() {
                 let mut o = g.procs.clone();
                 let k = |p: usize| key(&ps[p]) ^ 1 << 63;
                 l.arrange(&mut o, k, |p| if kids { V::S(sort_key(&proc_title(&ps[p]))) } else { V::N(0.0) });
@@ -463,24 +501,30 @@ impl Model {
                     rows.push(Row { key: k(p), kind: Kind::Child, expand: None, idx: i as u32, sub: p as u32 | 1 << 30 });
                 }
             }
-            for (w, a) in g.wins.iter().enumerate() {
-                rows.push(Row { key: 1 << 62 | a.hwnd as u64, kind: Kind::Child, expand: None, idx: i as u32, sub: w as u32 | 2 << 30 });
-                n += 1;
-            }
-            if g.procs.len() == 1 {
+            if !g.lists() {
                 for w in 0..g.services.len() {
-                    rows.push(Row { key: g.key ^ (n + w as u64) << 56 ^ 1 << 61, kind: Kind::Child, expand: None, idx: i as u32, sub: w as u32 | 3 << 30 });
+                    rows.push(Row { key: g.key ^ (1 + g.wins.len() as u64 + w as u64) << 56 ^ 1 << 61, kind: Kind::Child, expand: None, idx: i as u32, sub: w as u32 | 3 << 30 });
                 }
             }
         }
         l.set_rows(rows, seen);
+    }
+    /// A process outside its group: a service host goes by its services.
+    fn lone_title(&self, i: usize, s: &Snap) -> String {
+        let p = &s.procs[i];
+        if p.st.image.eq_ignore_ascii_case("svchost.exe") {
+            if let Some(g) = self.groups.iter().find(|g| g.main == i) {
+                return g.title.clone();
+            }
+        }
+        proc_title(p)
     }
     fn matches(&self, g: &Group, ps: &[Proc], f: &str) -> bool {
         g.title.to_lowercase().contains(f)
             || g.wins.iter().any(|w| w.title.to_lowercase().contains(f))
             || g.procs.iter().any(|&i| {
                 let p = &ps[i];
-                !p.pseudo() && p.pid.to_string().contains(f) || p.st.title().to_lowercase().contains(f) || p.st.publisher().to_lowercase().contains(f) || p.st.image.to_lowercase().contains(f)
+                !p.pseudo() && p.pid.to_string().contains(f) || proc_title(p).to_lowercase().contains(f) || p.st.title().to_lowercase().contains(f) || p.st.publisher().to_lowercase().contains(f) || p.st.image.to_lowercase().contains(f)
             })
     }
     fn sort_key(&self, i: usize, s: &Snap, by: u16) -> V {
@@ -525,7 +569,10 @@ impl Model {
                     _ => Cell::default(),
                 };
                 if id == c::NAME {
-                    c0.icon = ps.get(g.main).map(row_icon);
+                    c0.icon = match g.wins.get(sub).filter(|_| r.sub >> 30 == 2) {
+                        Some(w) => Some(w.icon.load(std::sync::atomic::Ordering::Relaxed)),
+                        None => ps.get(g.main).map(row_icon),
+                    };
                 }
                 if heat_col(id) {
                     c0.heat = 1;
@@ -534,10 +581,20 @@ impl Model {
             }
             1 => {
                 let Some(p) = ps.get(sub) else { return Cell::default() };
-                proc_cell(p, id, &Sum::of(p), &proc_title(p), g.kind, s, st, th, (p.eco, p.suspended, false), Sum::of(p).drain(&s.perf))
+                if id == c::NAME {
+                    return Cell { text: proc_title(p).into(), icon: Some(proc_icon(p, th.dark)), ..Default::default() };
+                }
+                lone_cell(p, id, g.kind, s, st, th)
             }
             _ => match ps.get(g.main) {
-                Some(p) => proc_cell(p, id, &g.sum, &g.title, g.kind, s, st, th, (g.eco, g.suspended, g.hung), g.trend),
+                Some(p) => {
+                    let mut c0 = proc_cell(p, id, &g.sum, &g.title, g.kind, s, st, th, (g.eco, g.suspended, g.hung), g.trend);
+                    if id == c::NAME {
+                        c0.icon = Some(group_icon(g, p));
+                    }
+                    // With rows of its own to say it, a group only shows the sign.
+                    if g.hung || g.folds() { c0 } else { said(c0, id, g.eco, g.suspended && !g.eco) }
+                }
                 None => Cell::default(),
             },
         }
@@ -548,7 +605,7 @@ fn status(g: &Group) -> (&'static str, char) {
     if g.hung {
         ("Not responding", ' ')
     } else if g.suspended {
-        ("Suspended", '\u{E769}')
+        ("Suspended", '\u{F2D9}')
     } else if g.eco {
         ("Efficiency mode", '\u{EC0A}')
     } else {
@@ -593,11 +650,32 @@ fn power_cell(v: f64) -> Cell {
 pub fn engine_name(e: Option<(u8, u8)>, p: &Perf) -> String {
     e.and_then(|(g, n)| p.gpus.iter().find(|x| x.index as u8 == g && !x.npu).and_then(|x| x.engines.get(n as usize)).map(|e| format!("GPU {g} - {}", e.name))).unwrap_or_default()
 }
-#[allow(clippy::too_many_arguments)]
+/// Spells the state of a process out beside its sign and greys what it uses.
+fn said(mut c0: Cell, id: u16, eco: bool, susp: bool) -> Cell {
+    if id == c::STATUS && c0.glyph.is_some() {
+        c0.text = if susp { "Suspended" } else { "Efficiency mode" }.into();
+        c0.dim = true;
+    }
+    c0.dim |= eco && id != c::NAME;
+    c0
+}
+/// The row of one process of a group or a user.
+fn lone_cell(p: &Proc, id: u16, kind: u8, s: &Snap, st: &Settings, th: &Theme) -> Cell {
+    let c0 = proc_cell(p, id, &Sum::of(p), "", kind, s, st, th, (p.eco, p.suspended, false), Sum::of(p).drain(&s.perf));
+    let susp = p.suspended && !p.pseudo() && p.pid > 4;
+    let mut c0 = said(c0, id, p.eco, susp);
+    c0.dim |= susp && id != c::NAME;
+    c0
+}
 /// Service hosts get Task Manager's gear instead of the exe icon.
 fn row_icon(p: &Proc) -> u32 {
-    if p.st.image.eq_ignore_ascii_case("svchost.exe") { 1 } else { p.st.icon.get().copied().unwrap_or(0) }
+    if p.st.image.eq_ignore_ascii_case("svchost.exe") { ICON_HOST } else { p.st.face().unwrap_or(0) }
 }
+/// A packaged app shows its logo, its processes the icons of their files.
+fn group_icon(g: &Group, p: &Proc) -> u32 {
+    p.st.logo.get().copied().filter(|_| g.pack).unwrap_or_else(|| row_icon(p))
+}
+#[allow(clippy::too_many_arguments)]
 fn proc_cell(p: &Proc, id: u16, sum: &Sum, title: &str, kind: u8, s: &Snap, st: &Settings, th: &Theme, f: (bool, bool, bool), trend: f64) -> Cell {
     if let Some(mut c0) = sum_cell(id, sum, &s.perf, st) {
         if !s.rates && id != c::MEM {
@@ -614,7 +692,7 @@ fn proc_cell(p: &Proc, id: u16, sum: &Sum, title: &str, kind: u8, s: &Snap, st: 
             if hung {
                 "Not responding".into()
             } else if susp && !p.pseudo() && p.pid > 4 {
-                Cell { glyph: Some(('\u{E769}', th.dim)), ..Default::default() }
+                Cell { glyph: Some(('\u{F2D9}', th.pause)), ..Default::default() }
             } else if eco {
                 Cell { glyph: Some(('\u{EC0A}', th.leaf)), ..Default::default() }
             } else {
@@ -656,7 +734,7 @@ pub fn detail_cell(p: &Proc, id: u16, s: &Snap, st: &Settings) -> Cell {
     }
     let t: String = match id {
         1 => return Cell { text: p.st.image.clone().into(), icon: Some(p.st.icon.get().copied().unwrap_or(0)), ..Default::default() },
-        2 => p.st.package().unwrap_or("").into(),
+        2 => p.st.label.get().cloned().unwrap_or_default(),
         3 => p.pid.to_string(),
         4 => (if p.hung { "Not responding" } else if p.suspended && p.pid > 4 { "Suspended" } else { "Running" }).into(),
         5 => match (d, p.pid) {
@@ -842,32 +920,54 @@ pub fn user_rows(s: &Snap, l: &mut List, open: &HashSet<u64>, filter: &str, m: &
         let op = open.contains(&k(i));
         rows.push(Row { key: k(i), kind: Kind::Item, expand: Some(op), idx: i as u32, sub: 0 });
         if op {
-            let mut g: Vec<usize> = (0..m.groups.len()).filter(|&g| s.procs.get(m.groups[g].main).is_some_and(|p| p.session == s.sessions[i].id && !p.pseudo())).collect();
-            l.arrange(&mut g, |g| m.groups[g].key, |g| if kids { m.sort_key(g, s, l.sort) } else { V::N(0.0) });
-            for g in g {
-                seen.push(m.groups[g].key);
-                rows.push(Row { key: m.groups[g].key, kind: Kind::Child, expand: None, idx: i as u32, sub: g as u32 | 1 << 30 });
+            // Every process by itself, whatever app it is part of.
+            let mut o: Vec<usize> = user_procs(s, s.sessions[i].id).map(|(p, _)| p).collect();
+            let k = |p: usize| key(&s.procs[p]) ^ 1 << 63;
+            l.arrange(&mut o, k, |p| {
+                let x = Sum::of(&s.procs[p]);
+                match l.sort {
+                    _ if !kids => V::N(0.0),
+                    c::CPU => V::N(x.cpu as f64),
+                    c::MEM => V::N(x.mem as f64),
+                    c::DISK => V::N(x.disk),
+                    c::NET => V::N(x.net),
+                    c::GPU => V::N(x.gpu as f64),
+                    c::ENGINE => V::S(sort_key(&engine_name(x.engine, &s.perf))),
+                    _ => V::S(sort_key(&m.lone_title(p, s))),
+                }
+            });
+            for p in o {
+                seen.push(k(p));
+                rows.push(Row { key: k(p), kind: Kind::Child, expand: None, idx: i as u32, sub: p as u32 | 1 << 30 });
             }
         }
     }
     l.set_rows(rows, seen);
 }
+fn user_procs(s: &Snap, id: u32) -> impl Iterator<Item = (usize, &Proc)> {
+    s.procs.iter().enumerate().filter(move |(_, p)| p.session == id && !p.pseudo())
+}
 pub fn user_sum(s: &Snap, id: u32) -> Sum {
     let mut u = Sum::default();
-    s.procs.iter().filter(|p| p.session == id && !p.pseudo()).for_each(|p| u.add(p));
+    user_procs(s, id).for_each(|(_, p)| u.add(p));
     u
 }
 pub fn user_cell(s: &Snap, m: &Model, r: &Row, id: u16, st: &Settings, th: &Theme, icon: Option<u32>) -> Cell {
     let Some(u) = s.sessions.get(r.idx as usize) else { return Cell::default() };
     if r.sub >> 30 == 1 {
-        return m.cell(&Row { idx: r.sub & 0x3fff_ffff, sub: 0, ..*r }, id, s, st, th);
+        let i = (r.sub & 0x3fff_ffff) as usize;
+        let Some(p) = s.procs.get(i) else { return Cell::default() };
+        if id == c::NAME {
+            return Cell { text: m.lone_title(i, s).into(), icon: Some(row_icon(p)), ..Default::default() };
+        }
+        return lone_cell(p, id, 1, s, st, th);
     }
     if let Some(c0) = sum_cell(id, &user_sum(s, u.id), &s.perf, st) {
         return c0;
     }
     match id {
         c::NAME => {
-            let n = m.groups.iter().filter(|g| s.procs.get(g.main).is_some_and(|p| p.session == u.id && !p.pseudo())).count();
+            let n = user_procs(s, u.id).count();
             Cell { text: format!("{} ({n})", u.title(st.full_name != 0)).into(), icon, ..Default::default() }
         }
         c::ID => u.id.to_string().into(),

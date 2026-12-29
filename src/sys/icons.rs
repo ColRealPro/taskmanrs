@@ -63,15 +63,73 @@ pub fn from_hicon(h: HICON, px: i32) -> Option<Pix> {
     }
 }
 
-/// Icon a window advertises (used by apps whose exe carries none).
-pub fn _from_window(w: windows::Win32::Foundation::HWND, px: i32) -> Option<Pix> {
-    let h = unsafe { HICON(GetClassLongPtrW(w, GCLP_HICONSM) as _) };
-    (!h.is_invalid()).then(|| from_hicon(h, px)).flatten()
+/// The arrow that opens a group, as the visual style has it for a tree. It is not
+/// drawn the same under the mouse.
+pub fn arrow(dark: bool, open: bool, hot: bool, px: i32) -> Option<std::rc::Rc<Pix>> {
+    use windows::core::w;
+    use windows::Win32::UI::Controls::{CloseThemeData, DrawThemeBackground, OpenThemeData};
+    type Key = (bool, bool, bool, i32);
+    thread_local!(static MADE: std::cell::RefCell<std::collections::HashMap<Key, Option<std::rc::Rc<Pix>>>> = Default::default());
+    let make = || unsafe {
+        let t = OpenThemeData(None, if dark { w!("DarkMode_Explorer::TreeView") } else { w!("Explorer::TreeView") });
+        if t.is_invalid() {
+            return None;
+        }
+        let mut bi = BITMAPINFO::default();
+        bi.bmiHeader = BITMAPINFOHEADER { biSize: 40, biWidth: px, biHeight: -px, biPlanes: 1, biBitCount: 32, ..Default::default() };
+        let (dc, mut bits) = (CreateCompatibleDC(None), std::ptr::null_mut());
+        let out = CreateDIBSection(Some(dc), &bi, DIB_RGB_COLORS, &mut bits, None, 0).ok().and_then(|bmp| {
+            let old = SelectObject(dc, bmp.into());
+            let r = windows::Win32::Foundation::RECT { left: 0, top: 0, right: px, bottom: px };
+            let ok = DrawThemeBackground(t, dc, if hot { 4 } else { 2 }, 1 + open as i32, &r, None).is_ok();
+            let _ = GdiFlush();
+            let v: Pix = std::slice::from_raw_parts(bits as *const u32, (px * px) as usize).into();
+            SelectObject(dc, old);
+            let _ = DeleteObject(bmp.into());
+            // A style without it leaves the bitmap empty.
+            (ok && v.iter().any(|p| p >> 24 != 0)).then(|| std::rc::Rc::new(v))
+        });
+        let _ = DeleteDC(dc);
+        let _ = CloseThemeData(t);
+        out
+    };
+    MADE.with(|m| m.borrow_mut().entry((dark, open, hot, px)).or_insert_with(make).clone())
+}
+
+/// The icon a window shows, which stays the window's own.
+pub fn of_window(w: windows::Win32::Foundation::HWND) -> Option<HICON> {
+    use windows::Win32::Foundation::{LPARAM, WPARAM};
+    let ask = |kind: u32| {
+        let mut r = 0usize;
+        unsafe { SendMessageTimeoutW(w, WM_GETICON, WPARAM(kind as usize), LPARAM(0), SMTO_BLOCK | SMTO_ABORTIFHUNG, 100, Some(&mut r)) };
+        r
+    };
+    let class = |i| unsafe { GetClassLongPtrW(w, i) };
+    let all: [&dyn Fn() -> usize; 4] = [&|| ask(ICON_SMALL2), &|| ask(ICON_SMALL), &|| class(GCLP_HICONSM), &|| class(GCLP_HICON)];
+    all.iter().map(|f| f()).find(|h| *h != 0).map(|h| HICON(h as _))
 }
 
 pub fn from_png(path: &str, px: i32) -> Option<Pix> {
     let (w, h, v) = png(&std::fs::read(path).ok()?)?;
     Some(resample(w, h, &v, px))
+}
+
+/// A picture in any format Windows reads. Starts COM on the calling thread.
+pub fn from_photo(path: &str, px: i32) -> Option<Pix> {
+    use windows::Win32::{Foundation::GENERIC_READ, Graphics::Imaging::*, System::Com::*};
+    let p = wide(path);
+    let mut v = vec![0u32; (px * px) as usize];
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let f: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok()?;
+        let d = f.CreateDecoderFromFilename(windows::core::PCWSTR(p.as_ptr()), None, GENERIC_READ, WICDecodeMetadataCacheOnDemand).ok()?;
+        let s = f.CreateBitmapScaler().ok()?;
+        s.Initialize(&d.GetFrame(0).ok()?, px as u32, px as u32, WICBitmapInterpolationModeFant).ok()?;
+        let c = f.CreateFormatConverter().ok()?;
+        c.Initialize(&s, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, None, 0.0, WICBitmapPaletteTypeCustom).ok()?;
+        c.CopyPixels(std::ptr::null(), px as u32 * 4, std::slice::from_raw_parts_mut(v.as_mut_ptr() as *mut u8, v.len() * 4)).ok()?;
+    }
+    Some(v.into())
 }
 
 /// Box filter to `px`×`px` in premultiplied space.
@@ -345,7 +403,10 @@ pub mod tm {
     pub const EXE: i32 = 1;
     pub const SERVICE: i32 = 2;
     pub const HOST: i32 = 3;
+    pub const WINDOW: i32 = 4;
     pub const USER: i32 = 5;
+    /// First of ten symbols for what a browser's processes are, then the same for the dark theme
+    pub const ROLE: i32 = 15;
     /// First of the 12 notification-area CPU levels
     pub const METER: i32 = 36;
 }

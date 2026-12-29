@@ -1,6 +1,6 @@
 //! Terminal-services sessions.
 use super::util::*;
-use windows::core::PWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::System::RemoteDesktop::*;
 
 #[derive(Clone, Default, PartialEq)]
@@ -13,6 +13,26 @@ pub struct Session {
     pub active: bool,
 }
 impl Session {
+    /// The picture of the account, `px` pixels wide. For a thread of its own.
+    pub fn picture(&self, px: i32) -> Option<super::icons::Pix> {
+        use windows::Win32::Security::{Authorization::ConvertSidToStringSidW, LookupAccountNameW, PSID, SID_NAME_USE};
+        let name = wide(&self.title(true));
+        let (mut sid, mut dom) = ([0u64; 9], [0u16; 256]);
+        let (mut n, mut d, mut kind) = (72, 256, SID_NAME_USE::default());
+        let mut text = PWSTR::null();
+        let sid = unsafe {
+            let p = PSID(sid.as_mut_ptr() as _);
+            LookupAccountNameW(None, PCWSTR(name.as_ptr()), Some(p), &mut n, Some(PWSTR(dom.as_mut_ptr())), &mut d, &mut kind).ok()?;
+            ConvertSidToStringSidW(p, &mut text).ok()?;
+            let s = from_pw(text);
+            let _ = windows::Win32::Foundation::LocalFree(Some(windows::Win32::Foundation::HLOCAL(text.0 as _)));
+            s
+        };
+        let k = Key::open(windows::Win32::System::Registry::HKEY_LOCAL_MACHINE, &format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\AccountPicture\\Users\\{sid}"))?;
+        // The smallest one that does not have to grow
+        let size = [32, 40, 48, 64].into_iter().find(|s| *s >= px).unwrap_or(96);
+        super::icons::from_photo(&k.str(&format!("Image{size}"))?, px)
+    }
     pub fn title(&self, full: bool) -> String {
         if full && !self.domain.is_empty() { format!("{}\\{}", self.domain, self.user) } else { self.user.clone() }
     }

@@ -131,9 +131,10 @@ fn resolve(packaged: bool, raw: &str, path: &str, file: &Entry, e: &Engine, px: 
         let p: Vec<&str> = raw.split('_').collect();
         let fam = format!("{}_{}", p[0], p[p.len() - 1]);
         let Some(k) = Package::open(raw).or_else(|| packages::by_family(&fam)) else { return HistItem { packaged: true, ..gone() } };
-        let icon = k.logo("", px, true).and_then(|f| icons::from_png(&f, px)).map_or(0, |i| e.add_icon(i));
+        let aumid = k.app_id("").map(|a| format!("{fam}!{a}")).unwrap_or_default();
+        let icon = packages::logo(&aumid).and_then(|f| icons::from_png(&f, px)).map_or(0, |i| e.add_icon(i));
         let name = Some(k.app_name("")).filter(|n| !n.is_empty()).unwrap_or_else(|| p[0].to_string());
-        return HistItem { id: fam.clone(), name, icon, packaged: true, aumid: k.app_id("").map(|a| format!("{fam}!{a}")).unwrap_or_default(), ..Default::default() };
+        return HistItem { id: fam.clone(), name, icon, packaged: true, aumid, ..Default::default() };
     }
     let low = raw.to_lowercase();
     if low == "system" {

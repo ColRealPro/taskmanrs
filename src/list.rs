@@ -147,6 +147,12 @@ pub struct List {
     pub focus: Option<u64>,
     pub anchor: Option<u64>,
     pub hover: Option<usize>,
+    /// The border around the focused row, or the open group it heads, is showing.
+    pub ring: bool,
+    /// Goes around one cell of that row instead, once the arrow keys went into it.
+    pub cell: Option<u16>,
+    /// The row whose arrow the mouse is over.
+    pub hot: Option<usize>,
     pub hover_col: Option<u16>,
     pub hover_bar: bool,
     /// Column header holding the keyboard focus, instead of a row.
@@ -286,6 +292,9 @@ impl List {
             focus: None,
             anchor: None,
             hover: None,
+            hot: None,
+            ring: false,
+            cell: None,
             hover_col: None,
             hover_bar: false,
             head: None,
@@ -367,12 +376,12 @@ impl List {
         self.ys.clear();
         let mut y = 0;
         self.ys.push(0);
-        let f = if self.big && FOCUS.with(|f| f.get()) && self.head.is_none() { self.focus } else { None };
+        let (ring, line) = (self.ringed(), self.d(1).max(1));
         for i in 0..self.rows.len() {
             y += self.row_h(self.rows[i].kind);
-            // The focus border adds to the row.
-            if f == Some(self.rows[i].key) {
-                y += 2 * self.d(1).max(1);
+            // The focus border adds to the rows at its ends.
+            if let Some((a, b)) = ring {
+                y += line * ((i == a) as i32 + (i == b) as i32);
             }
             self.ys.push(y);
         }
@@ -417,9 +426,45 @@ impl List {
         let b = self.body();
         Rect::new(b.x, b.y + self.ys[i] - self.scroll, b.w - self.d(BAR), self.ys[i + 1] - self.ys[i])
     }
-    /// The rows lit together with row `i`: an open group on Processes acts as one.
-    fn span(&self, i: usize) -> std::ops::RangeInclusive<usize> {
-        let kid = |j: usize| self.name == "processes" && self.rows.get(j).is_some_and(|r| r.kind == Kind::Child);
+    /// The first and last row inside the focus border.
+    fn ringed(&self) -> Option<(usize, usize)> {
+        let i = self.row_of(self.focus.filter(|_| self.big && self.ring && self.head.is_none() && self.cell.is_none())?)?;
+        Some(if self.rows[i].kind == Kind::Child { (i, i) } else { (i, *self.family(i).end()) })
+    }
+    /// The cell the keyboard is on, when it left the row as a whole.
+    fn boxed(&self) -> Option<(usize, u16)> {
+        Some((self.row_of(self.focus.filter(|_| self.big && self.ring && self.head.is_none())?)?, self.cell?))
+    }
+    /// Moves the focus one cell along the row, the first being the row itself. Returns
+    /// whether it could.
+    pub fn cell_step(&mut self, right: bool) -> bool {
+        let v = self.col_rects();
+        let i = self.cell.and_then(|c| v.iter().position(|r| r.0 == c)).unwrap_or(0);
+        let to = if right { i + 1 } else { i.wrapping_sub(1) };
+        let Some(&(id, x, w)) = v.get(to) else { return false };
+        self.cell = Some(id).filter(|_| to > 0);
+        let (x, vis) = (x - self.rect.x, self.rect.w - self.d(BAR));
+        if x < 0 {
+            self.hscroll += x;
+        } else if x + w > vis {
+            self.hscroll += x + w - vis;
+        }
+        self.clamp();
+        true
+    }
+    /// The group row `i` is listed under.
+    pub fn parent(&self, i: usize) -> Option<usize> {
+        Some(*self.family(i).start()).filter(|p| *p != i)
+    }
+    /// Shows or hides the focus border. Returns whether that changed anything.
+    pub fn set_ring(&mut self, on: bool) -> bool {
+        let was = std::mem::replace(&mut self.ring, on);
+        self.relayout();
+        was != on
+    }
+    /// Row `i` with the rows it belongs to: a group and everything listed under it.
+    fn family(&self, i: usize) -> std::ops::RangeInclusive<usize> {
+        let kid = |j: usize| self.rows.get(j).is_some_and(|r| r.kind == Kind::Child);
         let (mut a, mut b) = (i, i);
         while a > 0 && kid(a) {
             a -= 1;
@@ -430,7 +475,7 @@ impl List {
         a..=b
     }
     pub fn span_rect(&self, i: usize) -> Rect {
-        let s = self.span(i);
+        let s = self.family(i);
         let (a, b) = (self.row_rect(*s.start()), self.row_rect(*s.end()));
         Rect::new(a.x, a.y, a.w, b.b() - a.y)
     }
@@ -505,14 +550,21 @@ impl List {
         if i >= self.rows.len() {
             return Hit::Empty;
         }
+        // The space left of the rows in a group belongs to the group.
+        let i = if self.big && self.rows[i].kind == Kind::Child && x < self.rect.x - self.hscroll + self.d(30) { *self.family(i).start() } else { i };
         if self.rows[i].expand.is_some() {
             if let Some(c) = cols.iter().find(|c| c.0 == self.defs[0].id) {
-                if x >= c.1 + self.d(11) && x < c.1 + self.d(32) {
+                if ly < self.ys[i + 1] && x >= c.1 + self.d(11) && x < c.1 + self.d(32) {
                     return Hit::Expander(i);
                 }
             }
         }
-        Hit::Row(i, cols.iter().find(|c| x >= c.1 && x < c.1 + c.2).map_or(u16::MAX, |c| c.0))
+        match cols.iter().find(|c| x >= c.1 && x < c.1 + c.2) {
+            Some(c) => Hit::Row(i, c.0),
+            // The big lists end with their columns.
+            None if self.big => Hit::Empty,
+            None => Hit::Row(i, u16::MAX),
+        }
     }
 
     fn thumb(&self) -> Option<Rect> {
@@ -593,6 +645,40 @@ impl List {
         self.cols.insert(at, c);
     }
 
+    /// A click on row `i` of a big list. The first one inside an open group takes the
+    /// group as a whole; from then on each of its rows can be picked. `exact` (a right
+    /// click, or the second of a double click) goes for the row right away, and `stuck`
+    /// never gets past the group.
+    pub fn press(&mut self, i: usize, exact: bool, stuck: bool) {
+        if self.rows.get(i).is_none_or(|r| self.sel.contains(&r.key)) {
+            self.cell = None;
+            return;
+        }
+        let top = *self.family(i).start();
+        let y = self.scroll;
+        if i != top && (stuck || !exact && !self.picked(i)) {
+            self.select(top, false, false);
+            // Its first row may be far up; what was clicked stays where it is.
+            self.scroll = y;
+            self.clamp();
+        } else {
+            self.select(i, false, false);
+        }
+    }
+    /// Whether anything in the group of row `i` is selected.
+    fn picked(&self, i: usize) -> bool {
+        self.family(i).any(|j| self.sel.contains(&self.rows[j].key))
+    }
+    /// How row `i` of the big lists is lit: with its whole group, and on top of that by
+    /// itself, which only happens to the rows inside a group, and under the mouse only once
+    /// a click would pick them.
+    pub fn glow(&self, i: usize) -> (bool, bool) {
+        let at = |j: usize| self.sel.contains(&self.rows[j].key);
+        let hover = self.hover;
+        let top = *self.family(i).start();
+        (at(top) || hover.is_some_and(|h| self.family(i).contains(&h)), i != top && (at(i) || hover == Some(i) && self.picked(i)))
+    }
+
     pub fn select(&mut self, i: usize, ctrl: bool, shift: bool) {
         let Some(r) = self.rows.get(i).copied() else { return };
         if r.kind == Kind::Group {
@@ -615,6 +701,8 @@ impl List {
             self.anchor = Some(r.key);
         }
         self.focus = Some(r.key);
+        self.cell = None;
+        self.relayout();
         self.reveal(i);
     }
     /// Keyboard movement by `delta` selectable rows.
@@ -661,7 +749,11 @@ impl List {
             let cx = &mut cx;
             let wide = self.total_w();
             let x0 = self.rect.x - self.hscroll;
-            let hov = self.hover.map(|i| self.span(i));
+            let (ring, boxed) = (self.ringed(), self.boxed());
+            // The border makes room for itself: around a whole group on both sides, and
+            // around a row inside one on the right.
+            let kid = ring.is_some_and(|(a, _)| self.rows[a].kind == Kind::Child);
+            let extra = if ring.is_none() { 0 } else if kid { line } else { 2 * line };
             let focus = FOCUS.with(|f| f.get()) && self.head.is_none();
             let nat = if th.dark { &DARK } else { &LIGHT };
             if !self.big && !self.rows.is_empty() {
@@ -688,50 +780,61 @@ impl List {
                     }
                     continue;
                 }
-                let sel = self.sel.contains(&row.key);
-                let hot = hov.as_ref().is_some_and(|h| h.contains(&i));
-                let foc = focus && self.focus == Some(row.key);
+                let (head, tail) = (ring.is_some_and(|g| g.0 == i), ring.is_some_and(|g| g.1 == i));
+                // Inside the border all of a row moves over, but where it starts only the name.
+                let f = if head { line } else { 0 };
+                let dx = if !head && ring.is_some_and(|(a, b)| (a..=b).contains(&i)) { line } else { 0 };
                 // Only the columns light up, not the space after them.
-                let fr = Rect::new(x0, r.y, wide, r.h);
-                let mut on = false;
+                let fr = Rect::new(x0, r.y, wide + extra, r.h);
+                let mut on = 0;
                 if self.big {
-                    let up = row.kind == Kind::Child && self.sel.contains(&self.rows[*self.span(i).start()].key);
-                    on = sel || hot || up;
-                    if on {
+                    let (all, own) = self.glow(i);
+                    on = all as i32 + own as i32;
+                    if all {
                         cx.cv.fill(fr, th.hover);
                     }
+                    if own {
+                        cx.cv.fill(fr.inset(self.d(30) + dx, 0, 0, 0), if all { th.lift } else { th.hover });
+                    }
                 } else {
-                    nat.row(cx, fr, &cols, sel, self.hover == Some(i), self.lit, foc);
+                    let sel = self.sel.contains(&row.key);
+                    nat.row(cx, fr, &cols, sel, self.hover == Some(i), self.lit, focus && self.focus == Some(row.key));
                 }
-                let f = if foc && self.big { line } else { 0 };
+                let r = r.inset(0, f, 0, if tail { line } else { 0 });
                 for &(id, x, w) in &cols {
+                    let x = x + dx;
                     let cr = Rect::new(x, r.y, w, r.h);
                     if !cx.cv.visible(cr) {
                         continue;
                     }
                     let c = cell(&row, id);
+                    // The border around a cell also moves what is in it, on every side.
+                    let m = if boxed == Some((i, id)) { line } else { 0 };
                     if c.heat > 0 {
                         let k = (c.heat - 1).min(4) as usize;
                         cx.cv.fill(cr, th.heat[k]);
-                        let rule = Rect::new(x + w - line, r.y, line, r.h);
+                        let rule = Rect::new(x + w - line - m, r.y, line, r.h);
                         cx.cv.fill(rule, th.heat_line[k]);
-                        if on && th.dark {
+                        for _ in 0..if th.dark { on } else { 0 } {
                             cx.cv.fill(rule, th.cell.alpha(0.028));
                         }
                     } else if self.big {
-                        cx.cv.fill(Rect::new(x + w - line, r.y, line, r.h), th.rule);
+                        cx.cv.fill(Rect::new(x + w - line - m, r.y, line, r.h), th.rule);
                     }
                     let def = self.def(id);
                     let col = if c.dim { th.label } else { th.cell };
-                    let mut l = x + self.d(6);
+                    let mut l = x + self.d(6) + m;
                     if id == self.defs[0].id {
                         l = x + self.d(4);
                         if self.big {
                             if let Some(e) = row.expand {
-                                let gr = Rect::new(x + self.d(11) + f, r.y, self.d(20), r.h);
-                                // DirectUI strokes this chevron heavier than the font does.
-                                for _ in 0..2 {
-                                    cx.tx.draw(cx.cv, gr, if e { "\u{E70D}" } else { "\u{E76C}" }, font::I12, th.chev, Al::C);
+                                let n = self.d(16);
+                                match crate::sys::icons::arrow(th.dark, e, self.hot == Some(i), n) {
+                                    Some(p) => cx.cv.image(x + self.d(14) + f, r.y + self.d(5), n, n, &p, 1.0),
+                                    None => {
+                                        let gr = Rect::new(x + self.d(11) + f, r.y, self.d(20), r.h);
+                                        cx.tx.draw(cx.cv, gr, if e { "\u{E70D}" } else { "\u{E76C}" }, font::I12, th.chev, Al::C);
+                                    }
                                 }
                             }
                             // Processes indents children past the group's own icon.
@@ -744,20 +847,24 @@ impl List {
                             l += cx.ipx + self.d(if self.big { 6 } else { 2 });
                         }
                     }
-                    let mut rr = x + w - self.d(if self.big { 7 } else { 8 });
+                    let mut rr = x + w - self.d(if self.big { 7 } else { 8 }) - m;
                     if let Some((g, gc)) = c.glyph {
                         let gr = Rect::new(rr - self.d(24), r.y, self.d(24), r.h);
                         cx.tx.draw(cx.cv, gr, g.encode_utf8(&mut [0; 4]), font::I16, gc, Al::C);
-                        rr -= self.d(26);
+                        rr -= self.d(46);
                     }
                     if !c.text.is_empty() {
                         let y = if self.big { r.y } else { r.y + line };
                         cx.tx.draw(cx.cv, Rect::new(l, y, rr - l, r.h), &c.text, font::UI, col, if def.right { Al::R } else { Al::L });
                     }
+                    if m > 0 {
+                        frame(cx.cv, cr, line, th.cell);
+                    }
                 }
-                if f > 0 {
-                    frame(cx.cv, Rect::new(x0, r.y, wide + 2 * line, r.h), line, th.cell);
-                }
+            }
+            if let Some((a, b)) = ring {
+                let (l, y) = (if kid { self.d(30) } else { 0 }, self.row_rect(a).y);
+                frame(cx.cv, Rect::new(x0 + l, y, wide + extra - l, self.row_rect(b).b() - y), line, th.cell);
             }
         });
         // ---- header ----
